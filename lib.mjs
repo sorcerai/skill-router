@@ -77,31 +77,35 @@ export function fallbackDescription(body) {
 
 // Most of ~/.claude/skills is symlinks into a shared store (../../.agents/skills/*),
 // and Dirent.isDirectory() doesn't follow symlinks -- so a plain readdir walk
-// silently misses most skills. Resolve symlinked dirs via stat, and track
-// real paths already visited to survive a symlink cycle.
+// silently misses most skills. Resolve symlinked dirs via stat, and key the
+// visited set on each directory's REAL path: a symlink back to an ancestor is
+// then skipped outright, instead of being walked once more (which double-indexes
+// every skill under it) before the cycle closes. `seen` is per-root by design,
+// so the same store dir reached from two roots still goes through the normal
+// active > plugin > vault precedence.
 export async function findSkillFiles(dir, exclude, seen = new Set()) {
   const results = [];
+  let realDir;
+  try {
+    realDir = await realpath(dir);
+  } catch {
+    return results; // missing/unreadable root: tolerate silently
+  }
+  if (seen.has(realDir)) return results;
+  seen.add(realDir);
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
   } catch {
-    return results; // missing/unreadable root: tolerate silently
+    return results;
   }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (exclude && exclude(full)) continue;
     let isDir = entry.isDirectory();
     if (!isDir && entry.isSymbolicLink()) {
-      try {
-        const real = await realpath(full);
-        if (seen.has(real)) continue;
-        if ((await stat(full)).isDirectory()) {
-          seen.add(real);
-          isDir = true;
-        }
-      } catch {
-        continue; // broken symlink
-      }
+      // broken symlink: stat throws, stays a non-dir, falls through and is ignored
+      isDir = (await stat(full).catch(() => null))?.isDirectory() ?? false;
     }
     if (isDir) {
       results.push(...(await findSkillFiles(full, exclude, seen)));
@@ -216,6 +220,40 @@ export function search(query, limit) {
   }
   results.sort((a, b) => b.score - a.score);
   return results.slice(0, limit);
+}
+
+// --- front-end shared helpers -------------------------------------------------
+// server.mjs (MCP) and omp-extension/index.ts (OMP native) expose the same three
+// tools over different transports. The bodies live here so the two can't drift.
+
+export function searchWithFallback(query, limit) {
+  const capped = Math.min(Math.max(Number(limit) || 5, 1), 20);
+  const results = search(String(query ?? ""), capped);
+  if (results.length > 0) return results;
+  return { message: "No matches. Try broader or different terms.", totalIndexed: index.size };
+}
+
+export async function loadSkillById(wanted) {
+  const id = String(wanted ?? "");
+  const lower = id.toLowerCase();
+  const item =
+    index.get(slugify(id)) ?? [...index.values()].find((i) => i.name.toLowerCase() === lower);
+  if (!item) return { error: `Unknown skill id "${id}".`, closest: closestIds(id, 5) };
+  let siblings = [];
+  try {
+    siblings = (await readdir(path.dirname(item.path))).filter((f) => f !== "SKILL.md");
+  } catch {
+    // directory vanished between index and load; siblings stays empty
+  }
+  let content;
+  try {
+    content = await readFile(item.path, "utf8");
+  } catch {
+    return {
+      error: `Skill file unreadable at ${item.path} (moved or deleted since indexing). Run skill_reindex and search again.`,
+    };
+  }
+  return { id: item.id, name: item.name, path: item.path, siblings, content };
 }
 
 export function closestIds(query, n) {

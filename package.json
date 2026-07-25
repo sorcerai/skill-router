@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "main": "server.mjs",
+  "scripts": {
+    "test": "node test.mjs && node test-install.mjs && node test-audit.mjs"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0"
   }

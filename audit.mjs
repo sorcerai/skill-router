@@ -2,7 +2,8 @@
 // Maintenance report for the skill library: near-duplicates, malformed
 // SKILL.md files, dangling symlinks, and cross-root shadowing. Dependency-free
 // port of the concept in skill-auditor.ts (no embeddings/Convex, just stdlib).
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import path from "node:path";
 import {
   ROOTS,
   buildIndex,
@@ -16,8 +17,8 @@ const SHINGLE_SIZE = 8;
 function normalizeText(...parts) {
   return parts.join(" ").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
-function shingles(text) {
-  const words = normalizeText(text).split(/\s+/).filter(Boolean);
+function shingles(...parts) {
+  const words = normalizeText(...parts).split(/\s+/).filter(Boolean);
   const set = new Set();
   for (let i = 0; i + SHINGLE_SIZE <= words.length; i++) {
     set.add(words.slice(i, i + SHINGLE_SIZE).join(" "));
@@ -34,9 +35,19 @@ function jaccard(a, b) {
 }
 
 // findSkillFiles silently skips broken symlinks (that's the right call for the
-// server); the audit wants to surface them instead, so walk separately.
-async function findDanglingSymlinks(dir, exclude) {
+// server); the audit wants to surface them instead, so walk separately. Same
+// realpath/seen cycle guard as findSkillFiles -- without it a symlink pointing
+// at an ancestor recurses forever.
+async function findDanglingSymlinks(dir, exclude, seen = new Set()) {
   const results = [];
+  let realDir;
+  try {
+    realDir = await realpath(dir);
+  } catch {
+    return results;
+  }
+  if (seen.has(realDir)) return results;
+  seen.add(realDir);
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -44,18 +55,20 @@ async function findDanglingSymlinks(dir, exclude) {
     return results;
   }
   for (const entry of entries) {
-    const full = `${dir}/${entry.name}`;
+    const full = path.join(dir, entry.name);
     if (exclude && exclude(full)) continue;
+    let isDir = entry.isDirectory();
     if (entry.isSymbolicLink()) {
       try {
         await realpath(full);
       } catch {
-        results.push(full);
+        results.push(full); // the thing this walk exists to find
         continue;
       }
+      isDir = (await stat(full).catch(() => null))?.isDirectory() ?? false;
     }
-    if (entry.isDirectory() || entry.isSymbolicLink()) {
-      results.push(...(await findDanglingSymlinks(full, exclude)));
+    if (isDir) {
+      results.push(...(await findDanglingSymlinks(full, exclude, seen)));
     }
   }
   return results;

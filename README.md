@@ -48,17 +48,47 @@ node /absolute/path/to/install.mjs
 claude mcp add --scope user skill-router node /absolute/path/to/server.mjs
 ```
 
-`install.mjs` links `~/.claude/skill-router` to this repo because the OMP native skill-router extension imports `lib.mjs` from `~/.claude/skill-router`.
+`install.mjs` creates two symlinks so nothing runs from a drifting copy:
+
+| Link | Why |
+|---|---|
+| `~/.claude/skill-router` → repo | the OMP extension imports `lib.mjs` by absolute path |
+| `~/.omp/agent/extensions/skill-router` → `omp-extension/` | OMP native tools; skipped if `~/.omp` is absent |
+
+It never overwrites an existing file or a symlink pointing elsewhere — it reports and exits 1.
+
+### Two front ends, one implementation
+
+`server.mjs` (MCP, stdio) and `omp-extension/index.ts` (OMP native tools) are
+transport shells only. Both index and both tool bodies (`searchWithFallback`,
+`loadSkillById`) live in `lib.mjs`, so the two can't drift.
 
 ## Test
 
 ```bash
-node test.mjs
+npm test
 ```
 
-Self-contained: builds a fixture skill tree in a temp `HOME` (including a
-symlinked skill, a block-scalar description, an excluded plugin-cache entry,
-and a shadowed vault duplicate) and asserts against it over real stdio JSON-RPC.
+Self-contained — every test builds a fixture skill tree in a temp `HOME`, never
+touching the machine's real library:
+
+- `test.mjs` — the three tools over real stdio JSON-RPC, against a fixture with a
+  symlinked skill, a block-scalar description, an excluded plugin-cache entry,
+  and a shadowed vault duplicate.
+- `test-install.mjs` — `install.mjs` is idempotent, repairs a dangling link, and
+  refuses to clobber anything else.
+- `test-audit.mjs` — every `audit.mjs` detector fires (malformed, dangling,
+  shadowed, near-duplicate) and the walk terminates on a symlink cycle.
+
+## Maintenance
+
+```bash
+node audit.mjs
+```
+
+Reports malformed `SKILL.md` files, dangling symlinks, cross-root shadowing, and
+near-duplicate content over the **real** library. Exits 1 if it finds anything —
+including informational shadowing — so don't wire it into CI as a pass/fail gate.
 
 ## Security note
 

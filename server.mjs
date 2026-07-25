@@ -2,15 +2,13 @@
 // Lazy router over the local Claude Code skill library: search + load SKILL.md
 // files by keyword overlap, so a caller can find a skill without scanning
 // every directory itself.
-import { readFile, readdir } from "node:fs/promises";
-import path from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { buildIndex, search, closestIds, getIndex, slugify } from "./lib.mjs";
+import { buildIndex, searchWithFallback, loadSkillById } from "./lib.mjs";
 
 const server = new Server(
   { name: "skill-router", version: "0.1.0" },
@@ -60,48 +58,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
 
   if (name === "skill_search") {
-    const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 20);
-    const results = search(String(args.query ?? ""), limit);
-    if (results.length === 0) {
-      return textResult({
-        message: "No matches. Try broader or different terms.",
-        totalIndexed: getIndex().size,
-      });
-    }
-    return textResult(results);
+    return textResult(searchWithFallback(args.query, args.limit));
   }
 
   if (name === "skill_load") {
-    const wanted = String(args.id ?? "");
-    const wantedSlug = slugify(wanted);
-    const index = getIndex();
-    let item = index.get(wantedSlug);
-    if (!item) {
-      const wantedLower = wanted.toLowerCase();
-      item = [...index.values()].find((i) => i.name.toLowerCase() === wantedLower);
-    }
-    if (!item) {
-      return textResult({
-        error: `Unknown skill id "${wanted}".`,
-        closest: closestIds(wanted, 5),
-      });
-    }
-    const dir = path.dirname(item.path);
-    let siblings = [];
-    try {
-      siblings = (await readdir(dir)).filter((f) => f !== "SKILL.md");
-    } catch {
-      // directory vanished between index and load; siblings stays empty
-    }
-    let content;
-    try {
-      content = await readFile(item.path, "utf8");
-    } catch {
-      return textResult({
-        error: `Skill file unreadable at ${item.path} (moved or deleted since indexing). Run skill_reindex and search again.`,
-      });
-    }
-    return textResult({ id: item.id, name: item.name, path: item.path, siblings, content });
+    return textResult(await loadSkillById(args.id));
   }
 
   if (name === "skill_reindex") {
