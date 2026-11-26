@@ -191,9 +191,11 @@ export async function validateSkillDir(skillDir, options = {}) {
   }
 
   // Fast built-in static scan over every text/script file in the skill bundle.
+  let baseReal = absDir;
   let scannedFiles = [];
   try {
-    scannedFiles = collectFiles(realpathSync(absDir));
+    baseReal = realpathSync(absDir);
+    scannedFiles = collectFiles(baseReal);
   } catch {
     scannedFiles = [skillFile];
   }
@@ -204,12 +206,19 @@ export async function validateSkillDir(skillDir, options = {}) {
     } catch {
       continue;
     }
-    const rel = path.relative(absDir, fp) || path.basename(fp);
+    const rel = (path.relative(baseReal, fp) || path.basename(fp)).replace(/\\/g, "/");
+    const isRefDoc = /^references\/.+\.md$/i.test(rel);
     for (const pat of SECRET_PATTERNS) {
       if (pat.re.test(text)) errors.push(`static security block in ${rel}: ${pat.name}`);
     }
     for (const pat of STATIC_DANGER_PATTERNS) {
-      if (pat.re.test(text)) errors.push(`static security block in ${rel}: ${pat.name}`);
+      if (pat.re.test(text)) {
+        if (pat.name === "Remote script pipe to shell" && isRefDoc) {
+          warnings.push(`static security note in ${rel}: ${pat.name}`);
+        } else {
+          errors.push(`static security block in ${rel}: ${pat.name}`);
+        }
+      }
     }
   }
 

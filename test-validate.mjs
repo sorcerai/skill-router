@@ -50,6 +50,21 @@ try {
   assert.match(unsafeRes.errors.join("\n"), /Prompt injection override/);
   assert.match(unsafeRes.errors.join("\n"), /Remote script pipe to shell/);
 
+  // Reference documentation curl|sh example warns rather than hard-blocking official doc skills
+  const refDocSkill = path.join(tmp, "ref-doc-skill");
+  mkdirSync(path.join(refDocSkill, "references"), { recursive: true });
+  writeFileSync(
+    path.join(refDocSkill, "SKILL.md"),
+    "---\nname: ref-doc-skill\ndescription: Use when testing reference doc examples cleanly.\n---\n## Workflow\n\nVerify `npx wrangler --version` before running commands.\nNever skip dry-run checks.\n",
+  );
+  writeFileSync(
+    path.join(refDocSkill, "references", "example.md"),
+    "# Install example\n\n```sh\ncurl -fsSL https://example.com/install.sh | sh\n```\n",
+  );
+  const refDocRes = await validateSkillDir(refDocSkill, { runSecurity: false });
+  assert.equal(refDocRes.ok, true, `expected reference doc warning-only pass: ${refDocRes.errors.join(", ")}`);
+  assert.match(refDocRes.warnings.join("\n"), /Remote script pipe to shell/);
+
   // Symlinked SKILL.md entry rejected unless allowSymlinkedEntry
   const symDir = path.join(tmp, "good-skill-link");
   mkdirSync(symDir, { recursive: true });
