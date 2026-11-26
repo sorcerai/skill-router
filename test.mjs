@@ -55,18 +55,27 @@ child.stdout.on("data", (chunk) => {
     if (!line.trim()) continue;
     const msg = JSON.parse(line);
     if (msg.id !== undefined && pending.has(msg.id)) {
-      pending.get(msg.id)(msg);
+      pending.get(msg.id).resolve(msg);
       pending.delete(msg.id);
     }
   }
 });
 
+function rejectPending(error) {
+  for (const request of pending.values()) request.reject(error);
+  pending.clear();
+}
+child.on("error", rejectPending);
+child.on("close", (code, signal) => {
+  rejectPending(new Error(`MCP server closed before replying (code=${code}, signal=${signal})`));
+});
+
 function send(method, params) {
-  return new Promise((resolve) => {
-    const id = nextId++;
-    pending.set(id, resolve);
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-  });
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const id = nextId++;
+  pending.set(id, { resolve, reject });
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  return promise;
 }
 const notify = (method, params) =>
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");

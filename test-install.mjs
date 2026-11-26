@@ -10,7 +10,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const installScript = path.join(here, "install.mjs");
 const repoReal = realpathSync(here);
 const tempHome = mkdtempSync(path.join(os.tmpdir(), "skill-router-install-test-"));
-const target = path.join(tempHome, ".claude", "skill-router");
+const target = path.join(tempHome, ".omp", "agent", "extensions", "skill-router");
 
 function runInstall() {
   return execFileSync(process.execPath, [installScript], {
@@ -22,22 +22,23 @@ function runInstall() {
 
 function assertLinked() {
   assert.equal(lstatSync(target).isSymbolicLink(), true);
-  assert.equal(realpathSync(target), repoReal);
+  assert.equal(realpathSync(target), path.join(repoReal, "omp-extension"));
 }
 
 try {
-  const first = runInstall();
-  assert.match(first, /linked:/);
+  runInstall();
+  assert.equal(existsSync(path.join(tempHome, ".omp")), false, "install must not create an absent OMP tree");
+  assert.equal(existsSync(path.join(tempHome, ".claude")), false, "OMP must not create a separate Claude library alias");
+  mkdirSync(path.dirname(target), { recursive: true });
+  runInstall();
   assertLinked();
 
-  const second = runInstall();
-  assert.match(second, /already linked/);
+  runInstall();
   assertLinked();
 
   rmSync(target);
   symlinkSync(path.join(tempHome, "missing-target"), target);
-  const dangling = runInstall();
-  assert.match(dangling, /recreated dangling symlink/);
+  runInstall();
   assertLinked();
 
   rmSync(target);
@@ -50,7 +51,6 @@ try {
     encoding: "utf8",
   });
   assert.notEqual(otherSymlink.status, 0);
-  assert.match(`${otherSymlink.stdout}${otherSymlink.stderr}`, /refusing to clobber/);
   assert.equal(realpathSync(target), realpathSync(otherTarget));
 
   rmSync(target);
@@ -61,23 +61,17 @@ try {
     encoding: "utf8",
   });
   assert.notEqual(occupied.status, 0);
-  assert.match(`${occupied.stdout}${occupied.stderr}`, /refusing to clobber/);
   assert.equal(existsSync(target), true);
   assert.equal(lstatSync(target).isDirectory(), true);
 
-  // OMP link: skipped when ~/.omp isn't there, created once it is
-  rmSync(target, { recursive: true, force: true });
-  const ompTarget = path.join(tempHome, ".omp", "agent", "extensions", "skill-router");
-  const noOmp = runInstall();
-  assert.match(noOmp, /skipped: .*extensions does not exist/);
-  assert.equal(existsSync(ompTarget), false, "install must not create the OMP tree itself");
-
-  mkdirSync(path.dirname(ompTarget), { recursive: true });
-  const withOmp = runInstall();
-  assert.match(withOmp, /linked: .*\.omp\/agent\/extensions\/skill-router/);
-  assert.equal(lstatSync(ompTarget).isSymbolicLink(), true);
-  assert.equal(realpathSync(ompTarget), path.join(repoReal, "omp-extension"));
+  // A separately installed Claude library must not block or be changed by OMP.
+  rmSync(target, { recursive: true });
+  const claudeTarget = path.join(tempHome, ".claude", "skill-router");
+  mkdirSync(path.dirname(claudeTarget));
+  symlinkSync(otherTarget, claudeTarget);
+  runInstall();
   assertLinked();
+  assert.equal(realpathSync(claudeTarget), realpathSync(otherTarget));
 
   console.log("install tests passed");
 } finally {

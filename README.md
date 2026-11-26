@@ -48,14 +48,15 @@ node /absolute/path/to/install.mjs
 claude mcp add --scope user skill-router node /absolute/path/to/server.mjs
 ```
 
-`install.mjs` creates two symlinks so nothing runs from a drifting copy:
+`install.mjs` links the OMP transport and its sibling library as one checkout:
 
 | Link | Why |
 |---|---|
-| `~/.claude/skill-router` → repo | the OMP extension imports `lib.mjs` by absolute path |
 | `~/.omp/agent/extensions/skill-router` → `omp-extension/` | OMP native tools; skipped if `~/.omp` is absent |
 
 It never overwrites an existing file or a symlink pointing elsewhere — it reports and exits 1.
+
+OMP uses the `lib.mjs` next to its extension package, not `~/.claude/skill-router`. Existing Claude installations and links are left untouched.
 
 ### Two front ends, one implementation
 

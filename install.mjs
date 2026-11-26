@@ -1,36 +1,21 @@
 #!/usr/bin/env node
-// Links this repo into the places that load it, so both front ends track the
-// checkout instead of drifting copies:
-//   ~/.claude/skill-router            -> repo        (lib.mjs import path)
-//   ~/.omp/agent/extensions/skill-router -> repo/omp-extension (OMP native tools)
-// The OMP link is skipped when OMP isn't installed. Never clobbers anything.
-import { lstat, mkdir, readlink, realpath, rm, symlink } from "node:fs/promises";
+// Link the OMP transport and its sibling library as one checkout.
+// Skip absent OMP installs and never modify a separate Claude library.
+import { lstat, readlink, realpath, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const home = process.env.HOME || os.homedir();
 if (!home) {
-  console.error("error: HOME is not set; cannot locate ~/.claude/skill-router");
+  console.error("error: HOME is not set; cannot locate ~/.omp/agent/extensions");
   process.exit(1);
 }
 
 const repoDir = await realpath(path.dirname(fileURLToPath(import.meta.url)));
 
-// `parent` must already exist for optional links (OMP): a missing ~/.omp means
-// OMP isn't installed, and we don't create trees for tools that aren't there.
-const LINKS = [
-  {
-    target: path.join(home, ".claude", "skill-router"),
-    source: repoDir,
-    createParent: true,
-  },
-  {
-    target: path.join(home, ".omp", "agent", "extensions", "skill-router"),
-    source: path.join(repoDir, "omp-extension"),
-    createParent: false,
-  },
-];
+const target = path.join(home, ".omp", "agent", "extensions", "skill-router");
+const source = path.join(repoDir, "omp-extension");
 
 async function pointsAt(target, source) {
   const link = await readlink(target);
@@ -39,13 +24,12 @@ async function pointsAt(target, source) {
 }
 
 // Returns true on success, false if the target is occupied by something else.
-async function ensureLink({ target, source, createParent }) {
+async function ensureLink(target, source) {
   const parent = path.dirname(target);
   try {
-    if (createParent) await mkdir(parent, { recursive: true });
-    else await lstat(parent);
+    await lstat(parent);
   } catch (err) {
-    if (!createParent && err?.code === "ENOENT") {
+    if (err?.code === "ENOENT") {
       console.log(`skipped: ${parent} does not exist`);
       return true;
     }
@@ -85,8 +69,4 @@ async function ensureLink({ target, source, createParent }) {
   return false;
 }
 
-let ok = true;
-for (const link of LINKS) {
-  if (!(await ensureLink(link))) ok = false;
-}
-process.exit(ok ? 0 : 1);
+process.exit((await ensureLink(target, source)) ? 0 : 1);

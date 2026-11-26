@@ -12,3 +12,5 @@ CLAUDE.md
 .claude/
 .codex/
 .agents/
+
+.beads.gate.lock
