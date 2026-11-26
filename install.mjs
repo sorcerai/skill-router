@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Link the OMP transport and its sibling library as one checkout.
 // Skip absent OMP installs and never modify a separate Claude library.
-import { lstat, readlink, realpath, rm, symlink } from "node:fs/promises";
+import { lstat, readlink, realpath, symlink, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,7 +55,7 @@ async function ensureLink(target, source) {
       }
     } catch (err) {
       if (err?.code === "ENOENT") {
-        await rm(target);
+        await unlink(target);
         await symlink(source, target, "dir");
         console.log(`recreated dangling symlink: ${target} -> ${source}`);
         return true;

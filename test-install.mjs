@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,12 +36,12 @@ try {
   runInstall();
   assertLinked();
 
-  rmSync(target);
+  unlinkSync(target);
   symlinkSync(path.join(tempHome, "missing-target"), target);
   runInstall();
   assertLinked();
 
-  rmSync(target);
+  unlinkSync(target);
   const otherTarget = path.join(tempHome, "other-target");
   mkdirSync(otherTarget);
   symlinkSync(otherTarget, target);
@@ -53,7 +53,7 @@ try {
   assert.notEqual(otherSymlink.status, 0);
   assert.equal(realpathSync(target), realpathSync(otherTarget));
 
-  rmSync(target);
+  unlinkSync(target);
   mkdirSync(target);
   const occupied = spawnSync(process.execPath, [installScript], {
     cwd: here,
