@@ -5,12 +5,14 @@
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import {
-  ROOTS,
   buildIndex,
+  currentHome,
   getIndex,
   findSkillFiles,
   isExcludedPluginPath,
+  isExcludedSkillPath,
   parseFrontmatter,
+  resolveRoots,
 } from "./lib.mjs";
 
 const SHINGLE_SIZE = 8;
@@ -34,10 +36,6 @@ function jaccard(a, b) {
   return union === 0 ? 0 : inter / union;
 }
 
-// findSkillFiles silently skips broken symlinks (that's the right call for the
-// server); the audit wants to surface them instead, so walk separately. Same
-// realpath/seen cycle guard as findSkillFiles -- without it a symlink pointing
-// at an ancestor recurses forever.
 async function findDanglingSymlinks(dir, exclude, seen = new Set()) {
   const results = [];
   let realDir;
@@ -62,7 +60,7 @@ async function findDanglingSymlinks(dir, exclude, seen = new Set()) {
       try {
         await realpath(full);
       } catch {
-        results.push(full); // the thing this walk exists to find
+        results.push(full);
         continue;
       }
       isDir = (await stat(full).catch(() => null))?.isDirectory() ?? false;
@@ -83,6 +81,7 @@ function report(line) {
   issues++;
 }
 
+const roots = resolveRoots(currentHome());
 const counts = await buildIndex();
 const index = getIndex();
 const items = [...index.values()];
@@ -90,8 +89,8 @@ const items = [...index.values()];
 // --- malformed --------------------------------------------------------------
 section("MALFORMED");
 let malformedCount = 0;
-for (const { dir, source } of ROOTS) {
-  const exclude = source === "plugin" ? isExcludedPluginPath : undefined;
+for (const { dir, source } of roots) {
+  const exclude = (p) => isExcludedSkillPath(p) || (source === "plugin" && isExcludedPluginPath(p));
   for (const file of await findSkillFiles(dir, exclude)) {
     const raw = await readFile(file, "utf8").catch(() => null);
     if (raw === null) continue;
@@ -113,8 +112,8 @@ if (!malformedCount) console.log("  none");
 // --- dangling symlinks -------------------------------------------------------
 section("DANGLING SYMLINKS");
 let danglingCount = 0;
-for (const { dir, source } of ROOTS) {
-  const exclude = source === "plugin" ? isExcludedPluginPath : undefined;
+for (const { dir, source } of roots) {
+  const exclude = (p) => isExcludedSkillPath(p) || (source === "plugin" && isExcludedPluginPath(p));
   for (const link of await findDanglingSymlinks(dir, exclude)) {
     report(link);
     danglingCount++;
@@ -153,7 +152,7 @@ if (!dupCount) console.log("  none");
 
 // --- summary ------------------------------------------------------------------
 section("SUMMARY");
-console.log(`  active: ${counts.active}  plugin: ${counts.plugin}  vault: ${counts.vault}`);
+console.log(`  active: ${counts.active}  core: ${counts.core}  plugin: ${counts.plugin}  vault: ${counts.vault}`);
 console.log(`  total indexed: ${items.length}`);
 console.log(issues === 0 ? "CLEAN" : `${issues} issue(s) found`);
 process.exit(issues === 0 ? 0 : 1);

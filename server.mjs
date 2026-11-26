@@ -1,17 +1,14 @@
 #!/usr/bin/env node
-// Lazy router over the local Claude Code skill library: search + load SKILL.md
-// files by keyword overlap, so a caller can find a skill without scanning
-// every directory itself.
+// Lazy router over the local skill library: search + load SKILL.md files cleanly
+// without preloading hundreds of skill descriptions into main context.
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  ListToolsRequestSchema,
-  CallToolRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
-import { buildIndex, searchWithFallback, loadSkillById } from "./lib.mjs";
+import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { buildIndex, loadSkillById, searchWithFallback } from "./lib.mjs";
+import { recordUsage } from "./usage.mjs";
 
 const server = new Server(
-  { name: "skill-router", version: "0.1.0" },
+  { name: "skill-router", version: "0.2.0" },
   { capabilities: { tools: {} } },
 );
 
@@ -32,8 +29,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "skill_load",
-      description:
-        "Load the full SKILL.md content for a skill id (from skill_search) or name.",
+      description: "Load the full SKILL.md content for a skill id (from skill_search) or name.",
       inputSchema: {
         type: "object",
         properties: {
@@ -58,11 +54,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
 
   if (name === "skill_search") {
-    return textResult(searchWithFallback(args.query, args.limit));
+    const res = searchWithFallback(args.query, args.limit);
+    await recordUsage({
+      event: "mcp_search",
+      query: String(args.query || ""),
+      attachedIds: Array.isArray(res) ? res.map((r) => r.id) : [],
+    });
+    return textResult(res);
   }
 
   if (name === "skill_load") {
-    return textResult(await loadSkillById(args.id));
+    const res = await loadSkillById(args.id);
+    if (!res.error) await recordUsage({ event: "mcp_load", id: res.id });
+    return textResult(res);
   }
 
   if (name === "skill_reindex") {

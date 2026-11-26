@@ -1,0 +1,218 @@
+// Shared skill-vault health checks (`doctor`), `trim --dry-run`, `sync`, and `graduate`.
+import { execFile } from "node:child_process";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { buildIndex, currentHome, getIndex } from "./lib.mjs";
+import { summarizeUsage } from "./usage.mjs";
+import { validateSkillDir } from "./validate.mjs";
+
+const execFileAsync = promisify(execFile);
+const CORE_TOKEN_TARGET = 2500;
+const CORE_TOKEN_CAP = 5000;
+
+export function vaultRepoDir(home = currentHome()) {
+  const canonical = path.join(home, "repos", "skill-vault");
+  if (existsSync(canonical)) return canonical;
+  const vaultLink = path.join(home, ".skill-vault");
+  if (existsSync(vaultLink)) {
+    try {
+      const real = realpathSync(vaultLink);
+      return path.basename(real) === "skills" ? path.dirname(real) : real;
+    } catch {
+      return canonical;
+    }
+  }
+  return canonical;
+}
+
+function inspectVaultBacklinks(home) {
+  const legacyVault = path.join(home, ".claude", "skill-vault");
+  if (!existsSync(legacyVault)) return { present: false, backlinksToAgents: 0, total: 0 };
+  let total = 0;
+  let backlinksToAgents = 0;
+  try {
+    for (const entry of readdirSync(legacyVault, { withFileTypes: true })) {
+      const p = path.join(legacyVault, entry.name);
+      if (entry.isSymbolicLink()) {
+        total++;
+        try {
+          if (realpathSync(p).includes(`${path.sep}.agents${path.sep}skills${path.sep}`)) {
+            backlinksToAgents++;
+          }
+        } catch {
+          // broken symlink counted separately by audit
+        }
+      } else if (entry.isDirectory()) {
+        total++;
+      }
+    }
+  } catch {
+    return { present: false, backlinksToAgents: 0, total: 0 };
+  }
+  return { present: true, backlinksToAgents, total };
+}
+
+function inspectTrashAndSynced(home) {
+  const found = [];
+  for (const rel of [".agents/skills", ".claude/skills", ".claude/plugins"]) {
+    const dir = path.join(home, rel);
+    if (!existsSync(dir)) continue;
+    for (const bad of [".trash", "synced"]) {
+      if (existsSync(path.join(dir, bad))) found.push(path.join(dir, bad));
+    }
+  }
+  return found;
+}
+
+export async function runDoctor(homeInput = null) {
+  const home = currentHome(homeInput);
+  const counts = await buildIndex({ home });
+  const items = [...getIndex().values()];
+
+  const coreAndActive = items.filter((i) => i.source === "core" || i.source === "active");
+  const coreTokens = coreAndActive.reduce((sum, i) => sum + (i.descriptionTokens || 0), 0);
+
+  const claudeSkillsPath = path.join(home, ".claude", "skills");
+  let claudeSkillsState = "missing";
+  let claudeSkillsTarget = null;
+  if (existsSync(claudeSkillsPath)) {
+    const st = lstatSync(claudeSkillsPath);
+    if (st.isSymbolicLink()) {
+      claudeSkillsState = "symlink";
+      claudeSkillsTarget = readlinkSync(claudeSkillsPath);
+    } else if (st.isDirectory()) {
+      claudeSkillsState = "real-directory";
+    }
+  }
+
+  const vaultRepo = vaultRepoDir(home);
+  const vaultRepoExists = existsSync(path.join(vaultRepo, ".git"));
+  let vaultClean = null;
+  if (vaultRepoExists) {
+    try {
+      const { stdout } = await execFileAsync("git", ["-C", vaultRepo, "status", "--porcelain"], { timeout: 10_000 });
+      vaultClean = stdout.trim() === "";
+    } catch {
+      vaultClean = false;
+    }
+  }
+
+  let skillspectorAvailable = false;
+  try {
+    await execFileAsync("skillspector", ["--version"], {
+      env: { ...process.env, PATH: `${path.join(home, ".local/bin")}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ""}` },
+      timeout: 5_000,
+    });
+    skillspectorAvailable = true;
+  } catch {
+    skillspectorAvailable = false;
+  }
+
+  const backlinks = inspectVaultBacklinks(home);
+  const strayTrashOrSynced = inspectTrashAndSynced(home);
+
+  const issues = [];
+  if (coreTokens > CORE_TOKEN_CAP) {
+    issues.push(`Always-loaded Tier-0 tokens (${coreTokens}) exceed ${CORE_TOKEN_CAP} budget`);
+  } else if (coreTokens > CORE_TOKEN_TARGET) {
+    issues.push(`Always-loaded Tier-0 tokens (${coreTokens}) above recommended ${CORE_TOKEN_TARGET} target`);
+  }
+  if (claudeSkillsState === "real-directory") {
+    issues.push("~/.claude/skills is a real directory instead of symlink -> ../.agents/skills");
+  }
+  if (backlinks.backlinksToAgents > 0) {
+    issues.push(`${backlinks.backlinksToAgents} vault entries still symlink back into ~/.agents/skills/`);
+  }
+  if (strayTrashOrSynced.length) {
+    issues.push(`Found ${strayTrashOrSynced.length} .trash/synced directories under skill roots`);
+  }
+
+  return {
+    ok: issues.length === 0,
+    home,
+    counts,
+    totalIndexed: items.length,
+    alwaysLoadedSkills: coreAndActive.length,
+    alwaysLoadedTokens: coreTokens,
+    targetTokens: CORE_TOKEN_TARGET,
+    capTokens: CORE_TOKEN_CAP,
+    claudeSkillsState,
+    claudeSkillsTarget,
+    vaultRepo,
+    vaultRepoExists,
+    vaultClean,
+    backlinks,
+    strayTrashOrSynced,
+    skillspectorAvailable,
+    issues,
+  };
+}
+
+export async function trimDryRun(homeInput = null) {
+  const home = currentHome(homeInput);
+  await buildIndex({ home });
+  const { totalEvents, counts } = await summarizeUsage(home);
+  const coreSkills = [...getIndex().values()].filter((i) => i.source === "core" || i.source === "active");
+  const candidates = coreSkills
+    .map((s) => ({
+      id: s.id,
+      source: s.source,
+      descriptionTokens: s.descriptionTokens,
+      usageCount: counts.get(s.id) || 0,
+      path: s.path,
+    }))
+    .sort((a, b) => a.usageCount - b.usageCount || b.descriptionTokens - a.descriptionTokens);
+
+  return {
+    totalUsageEvents: totalEvents,
+    alwaysLoadedCount: coreSkills.length,
+    alwaysLoadedTokens: coreSkills.reduce((sum, s) => sum + s.descriptionTokens, 0),
+    demotionCandidates: candidates.filter((c) => c.usageCount === 0),
+  };
+}
+
+export async function syncVault({ home = null, push = false } = {}) {
+  const repo = vaultRepoDir(currentHome(home));
+  if (!existsSync(path.join(repo, ".git"))) {
+    return { ok: false, repo, error: `Shared vault repo not found at ${repo}` };
+  }
+  try {
+    const { stdout: statusOut } = await execFileAsync("git", ["-C", repo, "status", "--porcelain"], { timeout: 10_000 });
+    if (statusOut.trim()) {
+      return { ok: false, repo, error: "Vault repo has local uncommitted changes; commit or stash first" };
+    }
+    const { stdout: pullOut } = await execFileAsync("git", ["-C", repo, "pull", "--ff-only"], { timeout: 30_000 });
+    let pushOut = "";
+    if (push) {
+      ({ stdout: pushOut } = await execFileAsync("git", ["-C", repo, "push"], { timeout: 30_000 }));
+    }
+    return { ok: true, repo, pull: pullOut.trim(), push: pushOut.trim() };
+  } catch (err) {
+    return { ok: false, repo, error: err.message };
+  }
+}
+
+export async function graduateSkill(skillDir, { home = null, commit = true, push = false } = {}) {
+  const resolvedHome = currentHome(home);
+  const validation = await validateSkillDir(skillDir, { runSecurity: true, strictSecurity: false, qualityFloor: 40 });
+  if (!validation.ok) {
+    return { ok: false, error: `Validation failed: ${validation.errors.join("; ")}`, validation };
+  }
+  const repo = vaultRepoDir(resolvedHome);
+  const skillsRoot = path.join(repo, "skills");
+  mkdirSync(skillsRoot, { recursive: true });
+  const dest = path.join(skillsRoot, validation.name);
+  cpSync(realpathSync(skillDir), dest, { recursive: true });
+
+  if (commit && existsSync(path.join(repo, ".git"))) {
+    await execFileAsync("git", ["-C", repo, "add", path.join("skills", validation.name)], { timeout: 10_000 });
+    const { stdout: diffOut } = await execFileAsync("git", ["-C", repo, "status", "--porcelain"], { timeout: 10_000 });
+    if (diffOut.trim()) {
+      await execFileAsync("git", ["-C", repo, "commit", "-m", `feat(vault): graduate ${validation.name}`], { timeout: 10_000 });
+      if (push) await execFileAsync("git", ["-C", repo, "push"], { timeout: 30_000 });
+    }
+  }
+  return { ok: true, name: validation.name, dest, validation };
+}
