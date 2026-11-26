@@ -1,7 +1,8 @@
 // Ephemeral per-pane modular skill pack materializer.
 // Bundles selected skills into `<outDir>` and emits harness-specific isolation flags
 // so spawned workers load ONLY their task skills without polluting global pools.
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { buildIndex, getIndex } from "./lib.mjs";
 import { routeTask } from "./router.mjs";
@@ -117,6 +118,27 @@ export async function packSkills(options = {}) {
   if (!outDir) throw new Error("packSkills requires `outDir`");
 
   const packDir = path.resolve(outDir);
+  const homeResolved = path.resolve(home || os.homedir());
+  const cwdResolved = cwd ? path.resolve(cwd) : null;
+  const tmpResolved = path.resolve(os.tmpdir());
+  const tmpReal = realpathSync(os.tmpdir());
+  if (
+    packDir === path.parse(packDir).root ||
+    packDir === homeResolved ||
+    packDir === tmpResolved ||
+    packDir === tmpReal ||
+    homeResolved.startsWith(packDir + path.sep) ||
+    (cwdResolved && (packDir === cwdResolved || cwdResolved.startsWith(packDir + path.sep)))
+  ) {
+    throw new Error(`Refusing unsafe pack output path: ${packDir}`);
+  }
+  if (existsSync(packDir)) {
+    const entries = readdirSync(packDir);
+    const hasManifest = existsSync(path.join(packDir, "manifest.json"));
+    if (entries.length > 0 && !hasManifest) {
+      throw new Error(`Refusing to overwrite non-empty directory without pack manifest: ${packDir}`);
+    }
+  }
   rmSync(packDir, { recursive: true, force: true });
   mkdirSync(path.join(packDir, "skills"), { recursive: true });
 
@@ -220,6 +242,7 @@ export async function packSkills(options = {}) {
   const claudePluginRoot = buildClaudePlugin(packDir, `pack-${path.basename(packDir)}`, attached);
   const launch = harnessLaunchSpec(harness, packDir, attached, claudePluginRoot, routedMdPath);
 
+  const incompletePins = route.missingPins.length > 0;
   const manifest = {
     version: 2,
     createdAt: new Date().toISOString(),
@@ -230,9 +253,9 @@ export async function packSkills(options = {}) {
     packDir,
     routedMdPath,
     claudePluginRoot,
-    decision: attached.length ? (synthesized.length ? "synthesized" : route.decision === "gap" ? "route" : route.decision) : "gap",
+    decision: attached.length && !incompletePins ? (synthesized.length ? "synthesized" : route.decision === "gap" ? "route" : route.decision) : "gap",
     confidence: route.confidence,
-    gap: attached.length === 0,
+    gap: attached.length === 0 || incompletePins,
     attached,
     synthesized,
     missingPins: route.missingPins,

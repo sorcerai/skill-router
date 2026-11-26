@@ -202,6 +202,7 @@ export async function findSkillFiles(dir, exclude = isExcludedSkillPath, seen = 
   } catch {
     return results;
   }
+  if (exclude && exclude(realDir)) return results;
   if (allowedBases && !isInsideAnyBase(realDir, allowedBases)) return results;
   if (seen.has(realDir)) return results;
   seen.add(realDir);
@@ -221,10 +222,10 @@ export async function findSkillFiles(dir, exclude = isExcludedSkillPath, seen = 
     if (isDir) {
       results.push(...(await findSkillFiles(full, exclude, seen, allowedBases)));
     } else if (entry.name === "SKILL.md") {
-      if (allowedBases) {
-        const realFile = await realpath(full).catch(() => null);
-        if (!realFile || !isInsideAnyBase(realFile, allowedBases)) continue;
-      }
+      const realFile = await realpath(full).catch(() => null);
+      if (!realFile) continue;
+      if (exclude && exclude(realFile)) continue;
+      if (allowedBases && !isInsideAnyBase(realFile, allowedBases)) continue;
       results.push(full);
     }
   }

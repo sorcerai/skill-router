@@ -4,7 +4,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, re
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { buildIndex, currentHome, getIndex } from "./lib.mjs";
+import { buildIndex, currentHome, getIndex, slugify } from "./lib.mjs";
 import { summarizeUsage } from "./usage.mjs";
 import { validateSkillDir } from "./validate.mjs";
 
@@ -200,19 +200,27 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
   if (!validation.ok) {
     return { ok: false, error: `Validation failed: ${validation.errors.join("; ")}`, validation };
   }
+  const slug = slugify(validation.name);
+  if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+    return { ok: false, error: `Unsafe skill name for graduation: ${validation.name}`, validation };
+  }
   const repo = vaultRepoDir(resolvedHome);
-  const skillsRoot = path.join(repo, "skills");
+  const skillsRoot = path.resolve(repo, "skills");
   mkdirSync(skillsRoot, { recursive: true });
-  const dest = path.join(skillsRoot, validation.name);
+  const dest = path.resolve(skillsRoot, slug);
+  if (!dest.startsWith(skillsRoot + path.sep)) {
+    return { ok: false, error: `Destination escapes skills root: ${dest}`, validation };
+  }
   cpSync(realpathSync(skillDir), dest, { recursive: true });
 
+  const relSkill = path.join("skills", slug);
   if (commit && existsSync(path.join(repo, ".git"))) {
-    await execFileAsync("git", ["-C", repo, "add", path.join("skills", validation.name)], { timeout: 10_000 });
-    const { stdout: diffOut } = await execFileAsync("git", ["-C", repo, "status", "--porcelain"], { timeout: 10_000 });
+    await execFileAsync("git", ["-C", repo, "add", relSkill], { timeout: 10_000 });
+    const { stdout: diffOut } = await execFileAsync("git", ["-C", repo, "status", "--porcelain", "--", relSkill], { timeout: 10_000 });
     if (diffOut.trim()) {
-      await execFileAsync("git", ["-C", repo, "commit", "-m", `feat(vault): graduate ${validation.name}`], { timeout: 10_000 });
+      await execFileAsync("git", ["-C", repo, "commit", "--only", "-m", `feat(vault): graduate ${slug}`, "--", relSkill], { timeout: 10_000 });
       if (push) await execFileAsync("git", ["-C", repo, "push"], { timeout: 30_000 });
     }
   }
-  return { ok: true, name: validation.name, dest, validation };
+  return { ok: true, name: slug, dest, validation };
 }

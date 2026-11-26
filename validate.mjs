@@ -46,13 +46,17 @@ function augmentedEnv() {
   return { ...process.env, PATH: [...extra, process.env.PATH || ""].filter(Boolean).join(":") };
 }
 
-function collectFiles(rootDir, out = []) {
+function collectFiles(rootDir, out = [], symlinks = [], baseReal = rootDir) {
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
     const full = path.join(rootDir, entry.name);
-    if (entry.isDirectory()) collectFiles(full, out);
+    if (entry.isSymbolicLink()) {
+      symlinks.push((path.relative(baseReal, full) || entry.name).replace(/\\/g, "/"));
+      continue;
+    }
+    if (entry.isDirectory()) collectFiles(full, out, symlinks, baseReal);
     else if (entry.isFile()) out.push(full);
   }
-  return out;
+  return { files: out, symlinks };
 }
 
 export function scoreQuality(skillDir, fm, body) {
@@ -161,6 +165,8 @@ export async function validateSkillDir(skillDir, options = {}) {
   const fm = parseFrontmatter(raw);
   if (!fm.name) {
     errors.push("frontmatter missing required `name`");
+  } else if (/[/\\]|\.\./.test(fm.name) || fm.name === "." || fm.name === "..") {
+    errors.push(`unsafe frontmatter name ${JSON.stringify(fm.name)}: path separators or traversal prohibited`);
   } else {
     if (!SLUG_RE.test(fm.name) && slugify(fm.name) !== dirName.toLowerCase()) {
       warnings.push(`frontmatter name ${JSON.stringify(fm.name)} should be kebab-case`);
@@ -192,14 +198,18 @@ export async function validateSkillDir(skillDir, options = {}) {
 
   // Fast built-in static scan over every text/script file in the skill bundle.
   let baseReal = absDir;
-  let scannedFiles = [];
+  let collected = { files: [], symlinks: [] };
   try {
     baseReal = realpathSync(absDir);
-    scannedFiles = collectFiles(baseReal);
+    collected = collectFiles(baseReal, [], [], baseReal);
   } catch {
-    scannedFiles = [skillFile];
+    collected = { files: [skillFile], symlinks: [] };
   }
-  for (const fp of scannedFiles) {
+  for (const symRel of collected.symlinks) {
+    if (symRel === "SKILL.md" && allowSymlinkedEntry) continue;
+    errors.push(`static security block in ${symRel}: Symlink inside skill bundle`);
+  }
+  for (const fp of collected.files) {
     let text = "";
     try {
       text = readFileSync(fp, "utf8");

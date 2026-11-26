@@ -83,6 +83,39 @@ try {
   assert.equal(pinGap.decision, "gap");
   assert.deepEqual(pinGap.missingPins, ["nonexistent-skill"]);
 
+  // Single incidental keyword inside 4-term query must not pass precision floor even with role/project boosts; maxTokens caps unpinned size.
+  const scattered = {
+    id: "rare",
+    name: "rare",
+    description: "rare",
+    bodyForScoring: "rare",
+    bodyTokens: 10000,
+    descriptionTokens: 1,
+    source: "project",
+    roles: ["code"],
+    harnesses: ["pi"],
+  };
+  const padded = Array.from({ length: 100 }, (_, i) => ({
+    ...scattered,
+    id: `pad-${i}`,
+    name: `pad-${i}`,
+    description: "nothing relevant",
+    bodyForScoring: "nothing relevant",
+    bodyTokens: 20,
+    source: "vault",
+    roles: [],
+    harnesses: [],
+  }));
+  const noiseRes = routeTask("rare unrelated other words", [scattered, ...padded], { kind: "code", harness: "pi", maxTokens: 500 });
+  assert.equal(noiseRes.decision, "gap");
+  assert.equal(noiseRes.selected.length, 0);
+
+  // Excluded target via symlink must not leak into index
+  const leakSym = path.join(tmp, ".agents/skills/sneaky-trash-link");
+  symlinkSync(path.join(core, ".trash/trash-skill"), leakSym);
+  await buildIndex({ home: tmp });
+  assert.equal(getIndex().has("trash-skill"), false, "symlink into .trash must stay excluded");
+
   console.log("router tests passed");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

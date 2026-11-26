@@ -112,17 +112,23 @@ export function scoreDoc(doc, ctx, corpus) {
   const metaNorm = Math.min(metaRaw / (qNorm * idfScale * 0.9), 1);
   const bodyNorm = Math.min(bodyRaw / (qNorm * idfScale * 1.15), 1);
   const bodyHits = qTokens.reduce((n, t) => n + (doc.bodyTf.has(t) ? 1 : 0), 0);
+  const combinedHits = qTokens.reduce((n, t) => n + (doc.metaTf.has(t) || doc.bodyTf.has(t) || doc.nameTokens.has(t) ? 1 : 0), 0);
   const bodyCoverage = bodyHits / qTokens.length;
+  const coverage = combinedHits / qTokens.length;
 
   let exact = 0;
+  let exactFull = 0;
   if (ctx.lower && (ctx.lower === item.id || ctx.lower === doc.nameLower)) {
     exact = 1.0;
+    exactFull = 1.0;
+  } else if (ctx.lower.length >= 5 && doc.metaLower.includes(ctx.lower)) {
+    exact = 0.65;
+    exactFull = 0.65;
   } else if (qTokens.some((t) => t === item.id || (t.length >= 4 && doc.nameTokens.has(t)))) {
-    exact = 0.7;
+    exact = 0.7 * (qTokens.length > 1 ? coverage : 1);
   } else {
     const nameHits = qTokens.filter((t) => doc.nameTokens.has(t) || doc.nameLower.includes(t)).length;
-    if (nameHits > 0) exact = Math.min(0.35 + 0.2 * nameHits, 0.85);
-    else if (ctx.lower.length >= 5 && doc.metaLower.includes(ctx.lower)) exact = 0.65;
+    if (nameHits > 0) exact = Math.min(0.35 + 0.2 * nameHits, 0.85) * (qTokens.length > 1 ? coverage : 1);
   }
 
   let adjustment = 0;
@@ -131,6 +137,9 @@ export function scoreDoc(doc, ctx, corpus) {
 
   // Source bias: prefer project/active/core slightly over stale duplicate if scores tie closely.
   if (item.source === "project") adjustment += 0.04;
+  if (adjustment > 0 && exactFull < 0.65) {
+    adjustment *= coverage;
+  }
 
   // Negation suppression ("not X", "avoid Y") + frontmatter negative_triggers.
   for (const neg of ctx.negatedTerms) {
@@ -150,7 +159,10 @@ export function scoreDoc(doc, ctx, corpus) {
     0.56 * bodyNorm * (0.4 + 0.6 * bodyCoverage),
   );
   const base = combinedField + 0.15 * exact;
-  const confidence = base <= 0.02 ? 0 : Math.max(0, Math.min(1, base + adjustment));
+  let confidence = base <= 0.02 ? 0 : Math.max(0, Math.min(1, base + adjustment));
+  if (qTokens.length >= 3 && combinedHits <= 1 && exactFull === 0) {
+    confidence = Math.min(confidence, 0.3);
+  }
 
   return {
     confidence: Number(confidence.toFixed(4)),
@@ -205,7 +217,7 @@ export function routeTask(query, itemsIterable, options = {}) {
     if (selected.length >= maxSkills) break;
     if (!cand.pinned && cand.confidence < minConfidence) continue;
     const skillCost = (cand.bodyTokens || 0) + (cand.descriptionTokens || 0);
-    if (!cand.pinned && selected.length > 0 && estimatedTokens + skillCost > maxTokens) continue;
+    if (!cand.pinned && estimatedTokens + skillCost > maxTokens) continue;
     selected.push(cand);
     estimatedTokens += skillCost;
   }

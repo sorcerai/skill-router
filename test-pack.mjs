@@ -90,12 +90,43 @@ try {
   assert.ok(trim.totalUsageEvents >= 3);
   assert.equal(trim.demotionCandidates[0]?.id, "reverie");
 
-  // Graduate vetted synthesized skill into git-backed vault repo
+  // Unsafe overwrite & missing pin safeguards in packSkills
+  const unrelatedDir = path.join(tmp, "unrelated-workspace");
+  mkdirSync(unrelatedDir, { recursive: true });
+  writeFileSync(path.join(unrelatedDir, "important.txt"), "keep me");
+  let blocked = false;
+  try {
+    await packSkills({ home: tmp, cwd: repo, harness: "pi", task: "Cloudflare D1", outDir: unrelatedDir, runSecurity: false });
+  } catch (err) {
+    blocked = /Refusing to overwrite non-empty directory/.test(err.message);
+  }
+  assert.equal(blocked, true, "must refuse wiping non-pack directory");
+  assert.equal(existsSync(path.join(unrelatedDir, "important.txt")), true);
+
+  const partialPin = await packSkills({
+    home: tmp,
+    cwd: repo,
+    harness: "pi",
+    task: "Cloudflare D1",
+    explicitSkills: ["cloudflare-d1", "missing-skill"],
+    outDir: path.join(tmp, "packs/u4-pin-gap"),
+    runSecurity: false,
+  });
+  assert.equal(partialPin.decision, "gap");
+  assert.equal(partialPin.gap, true);
+  assert.deepEqual(partialPin.missingPins, ["missing-skill"]);
+
+  // Graduate vetted synthesized skill without committing unrelated staged files
   const vaultRepo = path.join(tmp, "repos/skill-vault");
   mkdirSync(path.join(vaultRepo, "skills"), { recursive: true });
   execFileSync("git", ["-C", vaultRepo, "init", "-q"]);
   execFileSync("git", ["-C", vaultRepo, "config", "user.name", "Test"]);
   execFileSync("git", ["-C", vaultRepo, "config", "user.email", "test@example.com"]);
+  writeFileSync(path.join(vaultRepo, "README.md"), "# Vault\n");
+  execFileSync("git", ["-C", vaultRepo, "add", "README.md"]);
+  execFileSync("git", ["-C", vaultRepo, "commit", "-q", "-m", "init"]);
+  writeFileSync(path.join(vaultRepo, "unrelated.txt"), "do not commit me\n");
+  execFileSync("git", ["-C", vaultRepo, "add", "unrelated.txt"]);
   const synthDir = path.join(tmp, "synth/custom-vitest");
   mkdirSync(synthDir, { recursive: true });
   writeFileSync(
@@ -105,6 +136,8 @@ try {
   const grad = await graduateSkill(synthDir, { home: tmp, commit: true, push: false });
   assert.equal(grad.ok, true, `graduate failed: ${grad.error}`);
   assert.ok(existsSync(path.join(vaultRepo, "skills/custom-vitest/SKILL.md")));
+  const stagedAfter = execFileSync("git", ["-C", vaultRepo, "diff", "--cached", "--name-only"], { encoding: "utf8" }).trim();
+  assert.equal(stagedAfter, "unrelated.txt", "graduate must not commit unrelated staged files");
 
   console.log("pack tests passed");
 } finally {
