@@ -56,11 +56,30 @@ function inspectVaultBacklinks(home) {
 
 function inspectTrashAndSynced(home) {
   const found = [];
+  const seenReal = new Set();
   for (const rel of [".agents/skills", ".claude/skills", ".claude/plugins"]) {
     const dir = path.join(home, rel);
     if (!existsSync(dir)) continue;
     for (const bad of [".trash", "synced"]) {
-      if (existsSync(path.join(dir, bad))) found.push(path.join(dir, bad));
+      const candidate = path.join(dir, bad);
+      if (!existsSync(candidate)) continue;
+      let real = candidate;
+      try {
+        real = realpathSync(candidate);
+      } catch {
+        // report unresolved path
+      }
+      if (seenReal.has(real)) continue;
+      seenReal.add(real);
+      if (bad === "synced") {
+        try {
+          const entries = readdirSync(candidate);
+          if (entries.some((n) => n.startsWith(".bucket-") || n === ".last-complete-round")) continue;
+        } catch {
+          // treat unreadable synced directory as stray
+        }
+      }
+      found.push(candidate);
     }
   }
   return found;

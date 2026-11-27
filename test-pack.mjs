@@ -31,12 +31,20 @@ try {
     "---\nname: cloudflare-d1\ndescription: Use when editing Cloudflare Workers and D1 SQLite migrations.\ntags: [cloudflare, d1, workers]\nroles: [code]\n---\n## Workflow\n\nNever bypass parameterized queries; verify with vitest.\n",
   );
 
-  // Doctor healthy check
+  // Managed Claude sync bucket (synced/.bucket-*) should not fail doctor; bare .trash should.
+  const bucketDir = path.join(core, "synced");
+  mkdirSync(bucketDir, { recursive: true });
+  writeFileSync(path.join(bucketDir, ".bucket-test"), "");
   const doc = await runDoctor(tmp);
   assert.equal(doc.alwaysLoadedSkills, 1);
   assert.equal(doc.totalIndexed, 2);
   assert.equal(doc.claudeSkillsState, "symlink");
   assert.equal(doc.issues.length, 0, `unexpected doctor issues: ${doc.issues.join(", ")}`);
+  const trashDir = path.join(core, ".trash");
+  mkdirSync(trashDir, { recursive: true });
+  const docWithTrash = await runDoctor(tmp);
+  assert.equal(docWithTrash.ok, false);
+  rmSync(trashDir, { recursive: true, force: true });
 
   // Materialize pi ephemeral pack
   const piPackDir = path.join(tmp, "packs/u1-pi");
