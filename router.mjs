@@ -135,8 +135,6 @@ export function scoreDoc(doc, ctx, corpus) {
   if (ctx.kind && item.roles?.length && item.roles.includes(ctx.kind)) adjustment += 0.12;
   if (ctx.harness && item.harnesses?.length && item.harnesses.includes(ctx.harness)) adjustment += 0.08;
 
-  // Source bias: prefer project/active/core slightly over stale duplicate if scores tie closely.
-  if (item.source === "project") adjustment += 0.04;
   if (adjustment > 0 && exactFull < 0.65) {
     adjustment *= coverage;
   }

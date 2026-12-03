@@ -158,10 +158,12 @@ export async function packSkills(options = {}) {
   const synthesized = [];
 
   for (const item of route.selected) {
+    const isProject = item.source === "project";
     const val = await validateSkillDir(path.dirname(item.realPath || item.path), {
-      runSecurity: false,
-      allowSymlinkedEntry: true,
-      qualityFloor: 0,
+      runSecurity: isProject ? Boolean(runSecurity) : false,
+      strictSecurity: isProject ? Boolean(runSecurity) : false,
+      allowSymlinkedEntry: !isProject,
+      qualityFloor: isProject ? 25 : 0,
     });
     if (!val.ok) {
       warnings.push(`Skipped ${item.id}: ${val.errors.join("; ")}`);

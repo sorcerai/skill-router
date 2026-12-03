@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Tests for validate.mjs: structural skill-kit checks, quality scoring, and static security gate.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { validateSkillDir } from "./validate.mjs";
 
+const here = path.dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(path.join(os.tmpdir(), "skill-router-validate-test-"));
 
 try {
@@ -82,6 +85,37 @@ try {
   assert.equal(travRes.ok, false);
   assert.match(travRes.errors.join("\n"), /path separators or traversal prohibited/);
   assert.match(travRes.errors.join("\n"), /Symlink inside skill bundle/);
+
+  // Fail-closed strictSecurity when PATH/HOME has no skillspector, plus --allow-missing-scanner CLI opt-out
+  const origHome = process.env.HOME;
+  const origPath = process.env.PATH;
+  try {
+    process.env.HOME = tmp;
+    process.env.PATH = "";
+    const strictMissing = await validateSkillDir(good, { runSecurity: true, strictSecurity: true });
+    assert.equal(strictMissing.ok, false, "strictSecurity must fail closed when skillspector is missing");
+    assert.match(strictMissing.errors.join("\n"), /skillspector required under strictSecurity/);
+
+    const warnMissing = await validateSkillDir(good, { runSecurity: true, strictSecurity: false });
+    assert.equal(warnMissing.ok, true, `expected warning-only pass when strictSecurity=false: ${warnMissing.errors.join(", ")}`);
+    assert.match(warnMissing.warnings.join("\n"), /skillspector CLI unavailable/);
+  } finally {
+    process.env.HOME = origHome;
+    process.env.PATH = origPath;
+  }
+
+  const cliBin = path.join(here, "bin", "skill-router.mjs");
+  const cliFail = spawnSync(process.execPath, [cliBin, "validate", good, "--security"], {
+    env: { ...process.env, HOME: tmp, PATH: "" },
+    encoding: "utf8",
+  });
+  assert.notEqual(cliFail.status, 0, "CLI validate --security must fail closed without skillspector");
+
+  const cliAllowed = spawnSync(process.execPath, [cliBin, "validate", good, "--security", "--allow-missing-scanner"], {
+    env: { ...process.env, HOME: tmp, PATH: "" },
+    encoding: "utf8",
+  });
+  assert.equal(cliAllowed.status, 0, `CLI validate --security --allow-missing-scanner should pass: ${cliAllowed.stderr}`);
 
   console.log("validate tests passed");
 } finally {
