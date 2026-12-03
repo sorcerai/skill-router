@@ -213,9 +213,9 @@ export async function syncVault({ home = null, push = false } = {}) {
   }
 }
 
-export async function graduateSkill(skillDir, { home = null, commit = true, push = false } = {}) {
+export async function graduateSkill(skillDir, { home = null, commit = true, push = false, strictSecurity = true } = {}) {
   const resolvedHome = currentHome(home);
-  const validation = await validateSkillDir(skillDir, { runSecurity: true, strictSecurity: false, qualityFloor: 40 });
+  const validation = await validateSkillDir(skillDir, { runSecurity: true, strictSecurity, qualityFloor: 40 });
   if (!validation.ok) {
     return { ok: false, error: `Validation failed: ${validation.errors.join("; ")}`, validation };
   }

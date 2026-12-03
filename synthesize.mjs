@@ -52,7 +52,7 @@ export async function searchRemoteSkills(query, { limit = 5, owner = null } = {}
   }
 }
 
-export async function fetchAndGateRemoteSkill(repo, skillName, stagingRoot, options = {}) {
+export async function fetchAndGateRemoteSkill(repo, skillName, stagingRoot, _options = {}) {
   const slug = slugify(skillName) || "remote-skill";
   const stageDir = path.join(stagingRoot, slug);
   rmSync(stageDir, { recursive: true, force: true });
@@ -68,7 +68,7 @@ export async function fetchAndGateRemoteSkill(repo, skillName, stagingRoot, opti
     const content = fmIdx >= 0 ? stdout.slice(fmIdx) : stdout;
     writeFileSync(path.join(stageDir, "SKILL.md"), content, "utf8");
     const validation = await validateSkillDir(stageDir, {
-      runSecurity: options.runSecurity ?? true,
+      runSecurity: true,
       strictSecurity: true,
       qualityFloor: 25,
     });
@@ -140,7 +140,7 @@ async function runZeroClaudeSynth(prompt, cwd, backend = "auto") {
   return { ok: false, error: errors.join(" | ") || "no non-Claude synthesizer succeeded" };
 }
 
-export async function synthesizeSkill({ task, kind = "code", cwd = null, outDir, slug = null, backend = "auto", runSecurity = true }) {
+export async function synthesizeSkill({ task, kind = "code", cwd = null, outDir, slug = null, backend = "auto", runSecurity = true, strictSecurity = true }) {
   const derivedSlug = slugify(slug || String(task).split(/\s+/).slice(0, 5).join("-")) || "task-skill";
   const targetDir = path.join(outDir, "synthesized", derivedSlug);
   rmSync(targetDir, { recursive: true, force: true });
@@ -157,7 +157,7 @@ export async function synthesizeSkill({ task, kind = "code", cwd = null, outDir,
   writeFileSync(path.join(targetDir, "SKILL.md"), gen.content, "utf8");
   const validation = await validateSkillDir(targetDir, {
     runSecurity,
-    strictSecurity: false,
+    strictSecurity: Boolean(runSecurity && strictSecurity),
     qualityFloor: 50,
   });
   if (!validation.ok) {

@@ -5,7 +5,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 export const DEFAULT_HOME = process.env.HOME ?? "/root";
-export const SOURCE_RANK = { project: 0, active: 1, core: 2, plugin: 3, vault: 4 };
+export const SOURCE_RANK = { active: 0, core: 1, plugin: 2, vault: 3, project: 4 };
 export const BODY_SCORE_CHARS = 12000;
 
 export function currentHome(home) {

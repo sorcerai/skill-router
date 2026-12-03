@@ -130,7 +130,7 @@ export async function runSkillSpector(skillDir, { timeoutMs = 45_000 } = {}) {
 export async function validateSkillDir(skillDir, options = {}) {
   const {
     runSecurity = false,
-    strictSecurity = false,
+    strictSecurity = Boolean(runSecurity),
     allowSymlinkedEntry = false,
     qualityFloor = 25,
     maxDescriptionWords = 160,

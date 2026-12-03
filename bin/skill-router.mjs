@@ -17,9 +17,9 @@ const USAGE = `skill-router v0.2.0 — modular skill routing and ephemeral pane 
 Usage:
   skill-router route "<task>" [--kind K] [--harness H] [--cwd DIR] [--k N] [--min-confidence F] [--json]
   skill-router pack "<task>" --harness H --out DIR [--kind K] [--cwd DIR] [--skills a,b] [--max-skills N] [--max-tokens N] [--allow-remote] [--allow-synthesize] [--no-security] [--synth-backend auto|pi|codex] [--json]
-  skill-router validate <skill-dir> [--security] [--strict-security] [--json]
-  skill-router synthesize "<task>" --out DIR [--slug NAME] [--kind K] [--cwd DIR] [--backend auto|pi|codex] [--no-security] [--json]
-  skill-router graduate <skill-dir> [--no-commit] [--push] [--json]
+  skill-router validate <skill-dir> [--security] [--strict-security] [--allow-missing-scanner] [--json]
+  skill-router synthesize "<task>" --out DIR [--slug NAME] [--kind K] [--cwd DIR] [--backend auto|pi|codex] [--no-security] [--allow-missing-scanner] [--json]
+  skill-router graduate <skill-dir> [--no-commit] [--push] [--allow-missing-scanner] [--json]
   skill-router doctor [--json]
   skill-router trim [--json]
   skill-router sync [--push] [--json]
@@ -76,6 +76,7 @@ const { values, positionals } = parseArgs({
     "no-security": { type: "boolean", default: false },
     security: { type: "boolean", default: false },
     "strict-security": { type: "boolean", default: false },
+    "allow-missing-scanner": { type: "boolean", default: false },
     "synth-backend": { type: "string", default: "auto" },
     backend: { type: "string", default: "auto" },
     "no-commit": { type: "boolean", default: false },
@@ -139,7 +140,7 @@ if (cmd === "route") {
   }
   const res = await validateSkillDir(dir, {
     runSecurity: values.security || values["strict-security"],
-    strictSecurity: values["strict-security"],
+    strictSecurity: Boolean(values["strict-security"] || (values.security && !values["allow-missing-scanner"])),
   });
   emit(res, values.json, [
     `${res.ok ? "PASS" : "FAIL"} ${res.name} (quality=${res.qualityScore}/100, desc=${res.descriptionTokens} tok)`,
@@ -162,6 +163,7 @@ if (cmd === "route") {
     outDir,
     backend: values.backend,
     runSecurity: !values["no-security"],
+    strictSecurity: !values["allow-missing-scanner"],
   });
   emit(res, values.json, [
     res.ok ? `SYNTHESIZED ${res.slug} -> ${res.skillFile} (${res.backend})` : `FAILED: ${res.error}`,
@@ -173,7 +175,11 @@ if (cmd === "route") {
     console.error("error: graduate requires `<skill-dir>`");
     process.exit(2);
   }
-  const res = await graduateSkill(dir, { commit: !values["no-commit"], push: values.push });
+  const res = await graduateSkill(dir, {
+    commit: !values["no-commit"],
+    push: values.push,
+    strictSecurity: !values["allow-missing-scanner"],
+  });
   emit(res, values.json, [res.ok ? `GRADUATED ${res.name} -> ${res.dest}` : `FAILED: ${res.error}`]);
   if (!res.ok) process.exit(1);
 } else if (cmd === "doctor") {
