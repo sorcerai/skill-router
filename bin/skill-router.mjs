@@ -60,6 +60,7 @@ const { values, positionals } = parseArgs({
   args: rawArgs.slice(1),
   allowPositionals: true,
   options: {
+    help: { type: "boolean", short: "h", default: false },
     json: { type: "boolean", default: false },
     kind: { type: "string" },
     harness: { type: "string", default: "pi" },
@@ -83,6 +84,11 @@ const { values, positionals } = parseArgs({
     push: { type: "boolean", default: false },
   },
 });
+
+if (values.help) {
+  console.log(USAGE);
+  process.exit(0);
+}
 
 if (cmd === "route") {
   const query = positionals.join(" ").trim();

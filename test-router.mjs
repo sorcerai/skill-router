@@ -116,6 +116,15 @@ try {
   await buildIndex({ home: tmp });
   assert.equal(getIndex().has("trash-skill"), false, "symlink into .trash must stay excluded");
 
+  // Subcommand --help and -h must print usage and exit 0 instead of throwing parseArgs error
+  const { execFileSync } = await import("node:child_process");
+  for (const helpFlag of ["--help", "-h"]) {
+    const out = execFileSync(process.execPath, [path.resolve("bin/skill-router.mjs"), "trim", helpFlag], {
+      encoding: "utf8",
+    });
+    assert.ok(out.includes("Usage:"), `trim ${helpFlag} should print usage`);
+  }
+
   console.log("router tests passed");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
