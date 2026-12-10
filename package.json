@@ -8,7 +8,7 @@
     "skill-router": "bin/skill-router.mjs"
   },
   "scripts": {
-    "test": "node test.mjs && node test-install.mjs && node test-audit.mjs && node test-router.mjs && node test-validate.mjs && node test-pack.mjs"
+    "test": "node test.mjs && node test-install.mjs && node test-audit.mjs && node test-router.mjs && node test-validate.mjs && node test-reachability.mjs && node test-pack.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0"

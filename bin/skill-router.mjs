@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Unified CLI for SkillRouter v2: route, pack, validate, synthesize, graduate, audit, doctor, trim, sync, mcp.
+// Unified CLI for SkillRouter v2: route, pack, validate, synthesize, graduate, audit, audit-docs, doctor, trim, sync, mcp.
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { buildIndex, getIndex } from "../lib.mjs";
 import { packSkills } from "../pack.mjs";
+import { auditDocs } from "../reachability.mjs";
 import { routeTask } from "../router.mjs";
 import { synthesizeSkill } from "../synthesize.mjs";
 import { validateSkillDir } from "../validate.mjs";
@@ -20,6 +21,7 @@ Usage:
   skill-router validate <skill-dir> [--security] [--strict-security] [--allow-missing-scanner] [--json]
   skill-router synthesize "<task>" --out DIR [--slug NAME] [--kind K] [--cwd DIR] [--backend auto|pi|codex] [--no-security] [--allow-missing-scanner] [--json]
   skill-router graduate <skill-dir> [--no-commit] [--push] [--allow-missing-scanner] [--json]
+  skill-router audit-docs [dir] [--entry FILE]... [--scope DIR]... [--exclude GLOB]... [--why FILE] [--today YYYY-MM] [--receipts] [--json]
   skill-router doctor [--json]
   skill-router trim [--json]
   skill-router sync [--push] [--json]
@@ -82,6 +84,12 @@ const { values, positionals } = parseArgs({
     backend: { type: "string", default: "auto" },
     "no-commit": { type: "boolean", default: false },
     push: { type: "boolean", default: false },
+    entry: { type: "string", multiple: true },
+    scope: { type: "string", multiple: true },
+    exclude: { type: "string", multiple: true },
+    why: { type: "string" },
+    today: { type: "string" },
+    receipts: { type: "boolean", default: false },
   },
 });
 
@@ -187,6 +195,38 @@ if (cmd === "route") {
     strictSecurity: !values["allow-missing-scanner"],
   });
   emit(res, values.json, [res.ok ? `GRADUATED ${res.name} -> ${res.dest}` : `FAILED: ${res.error}`]);
+  if (!res.ok) process.exit(1);
+} else if (cmd === "audit-docs") {
+  const targetDir = positionals[0] || ".";
+  const res = auditDocs(targetDir, {
+    entries: values.entry,
+    scopes: values.scope,
+    excludes: values.exclude,
+    why: values.why,
+    today: values.today,
+    receipts: values.receipts,
+  });
+  const lines = [];
+  if (values.why) {
+    lines.push(res.ok ? res.chain : res.errors.join("\n"));
+  } else {
+    lines.push(
+      `entries: ${res.entries.join(", ") || "none"} · scope: ${res.scopes.join(", ") || "none"} · ${res.reachableCount}/${res.scopedCount} reachable`,
+    );
+    for (const u of res.unreachable) lines.push(`  unreachable: ${u}`);
+    for (const s of res.staleReviews) {
+      lines.push(`  stale-review (${s.reviewMonth} <= ${s.currentMonth}): ${s.file}:${s.line}`);
+    }
+    if (res.receipts) {
+      lines.push(`receipts: checked=${res.receipts.checkedFiles} issues=${res.receipts.issues.length}`);
+      for (const issue of res.receipts.issues) {
+        lines.push(`  receipt-issue: ${issue.file}:${issue.line} — ${issue.message}`);
+      }
+    }
+    for (const err of res.errors) lines.push(`  error: ${err}`);
+    lines.push(res.ok ? "CLEAN" : "ISSUES FOUND");
+  }
+  emit(res, values.json, lines);
   if (!res.ok) process.exit(1);
 } else if (cmd === "doctor") {
   const res = await runDoctor();
