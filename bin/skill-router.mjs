@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Unified CLI for SkillRouter v2: route, pack, validate, synthesize, graduate, audit, audit-docs, doctor, trim, sync, mcp.
+// Unified CLI for SkillRouter v2: route, context, pack, validate, synthesize, graduate, audit, audit-docs, doctor, trim, sync, mcp.
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { matchConditionalContext } from "../conditional.mjs";
 import { buildIndex, getIndex } from "../lib.mjs";
 import { packSkills } from "../pack.mjs";
 import { auditDocs } from "../reachability.mjs";
@@ -17,6 +18,7 @@ const USAGE = `skill-router v0.2.0 — modular skill routing and ephemeral pane 
 
 Usage:
   skill-router route "<task>" [--kind K] [--harness H] [--cwd DIR] [--k N] [--min-confidence F] [--json]
+  skill-router context [--cwd DIR] [--files a,b] [--task "..."] [--max-bytes N] [--json]
   skill-router pack "<task>" --harness H --out DIR [--kind K] [--cwd DIR] [--skills a,b] [--max-skills N] [--max-tokens N] [--allow-remote] [--allow-synthesize] [--no-security] [--synth-backend auto|pi|codex] [--json]
   skill-router validate <skill-dir> [--security] [--strict-security] [--allow-missing-scanner] [--json]
   skill-router synthesize "<task>" --out DIR [--slug NAME] [--kind K] [--cwd DIR] [--backend auto|pi|codex] [--no-security] [--allow-missing-scanner] [--json]
@@ -90,6 +92,8 @@ const { values, positionals } = parseArgs({
     why: { type: "string" },
     today: { type: "string" },
     receipts: { type: "boolean", default: false },
+    // Scoped to `context` only so legacy commands keep rejecting unknown flags.
+    ...(cmd === "context" ? { files: { type: "string" }, task: { type: "string" }, "max-bytes": { type: "string" } } : {}),
   },
 });
 
@@ -248,6 +252,25 @@ if (cmd === "route") {
   const res = await syncVault({ push: values.push });
   emit(res, values.json, [res.ok ? `SYNCED ${res.repo}: ${res.pull || "ok"}` : `SYNC FAILED: ${res.error}`]);
   if (!res.ok) process.exit(1);
+} else if (cmd === "context") {
+  // Blank input is rejected instead of coerced (Number("") === 0); an explicit 0 stays valid.
+  const rawMax = values["max-bytes"];
+  const maxBytes = rawMax === undefined ? 8192 : rawMax.trim() ? Number(rawMax) : NaN;
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    console.error("error: --max-bytes must be a nonnegative integer");
+    process.exit(2);
+  }
+  const res = matchConditionalContext({
+    rootDir: values.cwd ? path.resolve(values.cwd) : process.cwd(),
+    files: values.files ? values.files.split(",").map((s) => s.trim()).filter(Boolean) : [],
+    task: values.task || "",
+    maxBytes,
+  });
+  emit(res, values.json, [
+    `matched=${res.matched.length} bytes=${res.totalBytes}/${maxBytes}${res.truncated ? " (truncated)" : ""}`,
+    ...res.matched.map((m) => `  - ${m.path} [${m.reason}]${m.pinned ? " pinned" : ""} (${m.bytes}b)`),
+    ...res.matched.flatMap((m) => ["", `## ${m.path}`, m.content]),
+  ]);
 } else {
   console.error(`unknown command: ${cmd}\n`);
   console.error(USAGE);
