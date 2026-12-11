@@ -11,6 +11,7 @@
 
 import { type } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { matchConditionalContext } from "../conditional.mjs";
 import * as router from "../lib.mjs";
 
 const searchSchema = type({
@@ -19,6 +20,12 @@ const searchSchema = type({
 });
 const loadSchema = type({
   id: type("string").describe("Skill id or name (case-insensitive)."),
+});
+const contextSchema = type({
+  "cwd?": type("string").describe("Root directory to scan (default: process working directory)."),
+  "files?": type("string[]").describe("Paths relative to cwd to match against conditional rules."),
+  "task?": type("string").describe("Task text to match against rule keywords."),
+  "maxBytes?": type("number").describe("Nonnegative integer content budget in bytes (default 6144)."),
 });
 
 let _built = false;
@@ -66,6 +73,17 @@ export default function skillRouterExtension(pi: ExtensionAPI) {
     async execute(_id, params: typeof loadSchema.infer) {
       const m = await lib();
       return text(await m.loadSkillById(params.id));
+    },
+  });
+
+  pi.registerTool({
+    name: "skill_context",
+    label: "Skill Context",
+    description: "Load pinned and path- or task-scoped project rules on demand, including after compaction.",
+    parameters: contextSchema,
+    async execute(_id, params: typeof contextSchema.infer) {
+      const { cwd: rootDir = process.cwd(), files, task, maxBytes = 6144 } = params;
+      return text(matchConditionalContext({ rootDir, files, task, maxBytes }));
     },
   });
 
