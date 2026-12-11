@@ -6,7 +6,7 @@
 // `skill-router context --json` CLI wiring with strict --max-bytes and context-only flags.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +32,13 @@ try {
   w("billing/GOTCHAS.md", "# billing\nStripe webhooks are idempotent; never retry 4xx.\n");
   w("auth/GOTCHAS.md", "# auth\nSessions rotate on login.\n");
   w("node_modules/dep/GOTCHAS.md", "# skipped\nmust never be discovered\n");
+  mkdirSync(path.join(tmp, ".git"));
+  mkdirSync(path.join(tmp, "nested-repo", ".git"), { recursive: true });
+  w("nested-worktree/.git", "gitdir: ../.git/worktrees/nested-worktree\n");
+  for (const dir of ["vendor/pkg", "third_party/lib", "nested-repo", "nested-worktree"]) {
+    w(`${dir}/GOTCHAS.md`, "# skipped\nmust never be discovered\n");
+    w(`${dir}/AGENTS.local.md`, "# skipped\nmust never be discovered\n");
+  }
   // Symlinks: one file link escaping the root, one directory link escaping the root, one in-root link.
   writeFileSync(path.join(outside, "GOTCHAS.md"), "# outside\nexfiltrated text must never appear\n");
   symlinkSync(path.join(outside, "GOTCHAS.md"), path.join(tmp, "billing", "AGENTS.local.md"));
@@ -78,6 +85,18 @@ try {
   assert.equal(frags.find((f) => f.path === ".claude/rules/stripe.md").content, "# stripe\nUse the idempotency key header.\n");
   assert.deepEqual(frags.find((f) => f.path === ".claude/rules/stripe.md").paths, ["billing/**/stripe.ts", "billing/stripe.ts"]);
   assert.deepEqual(frags.find((f) => f.path === ".claude/rules/migrate.md").taskMatch, ["migrate"]);
+
+  w("unreadable/GOTCHAS.md", "# unreadable\nmust not block sibling discovery\n");
+  const unreadable = path.join(tmp, "unreadable");
+  chmodSync(unreadable, 0o000);
+  try {
+    if (process.getuid() !== 0) {
+      assert.deepEqual(discoverConditionalFragments(tmp).map((f) => f.path).sort(), frags.map((f) => f.path).sort());
+    }
+  } finally {
+    chmodSync(unreadable, 0o700);
+    rmSync(unreadable, { recursive: true });
+  }
 
   // R2-F2: LF and CRLF frontmatter parse identically (inline array, block list, pin, body) and match the same.
   const lf = frags.find((f) => f.path === ".claude/rules/lf.md");

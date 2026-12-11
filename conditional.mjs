@@ -6,7 +6,7 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
-const SKIP_DIRS = new Set([".git", "node_modules", "target", ".venv", "dist"]);
+const SKIP_DIRS = new Set([".git", "node_modules", "target", ".venv", "dist", "vendor", "third_party"]);
 const LOCAL_FILES = new Set(["GOTCHAS.md", "AGENTS.local.md"]);
 const RULE_DIRS = [".agents/rules", ".claude/rules"];
 const TRUNCATED_MARK = "\n[... truncated ...]";
@@ -97,7 +97,15 @@ function truncateToBytes(text, maxBytes) {
 }
 
 function walk(dir, realRoot, rel, out) {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (rel && (err.code === "EACCES" || err.code === "EPERM" || err.code === "ENOENT")) return;
+    throw err;
+  }
+  if (rel && entries.some((e) => e.name === ".git")) return;
+  for (const e of entries) {
     const abs = path.join(dir, e.name);
     const relPath = rel ? `${rel}/${e.name}` : e.name;
     if (e.isDirectory()) {
@@ -110,7 +118,7 @@ function walk(dir, realRoot, rel, out) {
       real = realpathSync(abs);
       if (!statSync(real).isFile()) continue; // symlinked directories are not traversed
     } catch {
-      continue; // broken symlink
+      continue; // inaccessible or missing target
     }
     if (real !== realRoot && !real.startsWith(`${realRoot}${path.sep}`)) continue; // symlink escaping the project root
     out.push({ abs: real, relPath });
