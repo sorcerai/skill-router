@@ -4,11 +4,50 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildIndex, getIndex } from "./lib.mjs";
+import { matchConditionalContext } from "./conditional.mjs";
+import { buildIndex, getIndex, loadSkill, slugify } from "./lib.mjs";
 import { routeTask } from "./router.mjs";
-import { fetchAndGateRemoteSkill, searchRemoteSkills, synthesizeSkill } from "./synthesize.mjs";
+import { fetchAndGateRemoteSkill, refusedStageRoot, searchRemoteSkills, synthesizeSkill } from "./synthesize.mjs";
 import { recordUsage } from "./usage.mjs";
 import { validateSkillDir } from "./validate.mjs";
+
+// The floor limits reductions only. Never raise a caller's smaller budget to 1200.
+export function resolveResourceBudget(options = {}) {
+  const maxTokens = Number(options.maxTokens ?? 8000);
+  const maxSkills = Number(options.maxSkills ?? 4);
+  const quotaTier = options.quotaTier ?? "normal";
+  const difficulty = options.difficulty ?? "moderate";
+  const contextWindowTokens = Number.isFinite(options.contextWindowTokens) && options.contextWindowTokens > 0
+    ? options.contextWindowTokens : null;
+  let budgetEffective = maxTokens;
+  let maxSkillsEffective = maxSkills;
+  if (quotaTier === "tight") {
+    budgetEffective = Math.floor(maxTokens * 55 / 100);
+    maxSkillsEffective = Math.min(maxSkills, 3);
+  } else if (quotaTier === "abundant" && (difficulty === "hard" || difficulty === "very_hard")) {
+    // Cap automatic growth without cutting an already larger explicit request.
+    budgetEffective = Math.max(maxTokens, Math.min(12000, Math.floor(maxTokens * 1.25)));
+    maxSkillsEffective = Math.max(maxSkills, Math.min(6, maxSkills + 1));
+  }
+  if (difficulty === "trivial" || difficulty === "easy") {
+    const scale = difficulty === "trivial" ? 0.5 : 0.75;
+    budgetEffective = Math.floor(budgetEffective * scale);
+    maxSkillsEffective = Math.max(1, Math.floor(maxSkillsEffective * scale));
+  }
+  if (contextWindowTokens != null) {
+    budgetEffective = Math.min(budgetEffective, Math.floor(contextWindowTokens * 6 / 100));
+  }
+  budgetEffective = Math.max(Math.min(1200, maxTokens), budgetEffective);
+  return {
+    budgetRequested: maxTokens,
+    budgetEffective,
+    maxSkillsRequested: maxSkills,
+    maxSkillsEffective,
+    quotaTier,
+    difficulty,
+    contextWindowTokens,
+  };
+}
 
 function materializeSkillLink(sourceSkillFile, destSkillDir) {
   const srcDir = realpathSync(path.dirname(sourceSkillFile));
@@ -104,8 +143,7 @@ export async function packSkills(options = {}) {
     cwd = null,
     outDir,
     explicitSkills = [],
-    maxSkills = 4,
-    maxTokens = 8000,
+    stackProfile = "",
     minConfidence = 0.35,
     allowRemote = false,
     allowSynthesize = false,
@@ -117,6 +155,10 @@ export async function packSkills(options = {}) {
   if (!task || !String(task).trim()) throw new Error("packSkills requires a non-empty `task`");
   if (!outDir) throw new Error("packSkills requires `outDir`");
 
+  const budget = resolveResourceBudget(options);
+  const enforceBudget = options.quotaTier != null || options.difficulty != null || budget.contextWindowTokens != null;
+  const stack = stackProfile?.trim();
+  const query = stack ? `${task}\n${stack}` : task;
   const packDir = path.resolve(outDir);
   const homeResolved = path.resolve(home || os.homedir());
   const cwdResolved = cwd ? path.resolve(cwd) : null;
@@ -132,6 +174,8 @@ export async function packSkills(options = {}) {
   ) {
     throw new Error(`Refusing unsafe pack output path: ${packDir}`);
   }
+  const refused = refusedStageRoot(packDir, homeResolved, cwdResolved);
+  if (refused) throw new Error(refused);
   if (existsSync(packDir)) {
     const entries = readdirSync(packDir);
     const hasManifest = existsSync(path.join(packDir, "manifest.json"));
@@ -144,18 +188,36 @@ export async function packSkills(options = {}) {
 
   await buildIndex({ home, cwd });
   const index = getIndex();
-  const route = routeTask(task, index.values(), {
+  const route = routeTask(query, index.values(), {
     kind,
     harness,
     explicitSkills,
-    maxSkills,
-    maxTokens,
+    maxSkills: budget.maxSkillsEffective,
+    maxTokens: budget.budgetEffective,
     minConfidence,
+    outcomeStats: options.outcomeStats, // summarizeOutcomes() result; omitted -> lexical ranking only
   });
 
   const warnings = [];
   const attached = [];
   const synthesized = [];
+  let tokensUsed = 0;
+
+  // Use the router's estimate, counting only admitted skills. Pins and fallbacks
+  // historically bypass token limits, so retain that behavior for legacy calls.
+  function admit(item) {
+    const cost = item.bodyTokens + item.descriptionTokens;
+    if (enforceBudget && tokensUsed + cost > budget.budgetEffective) {
+      warnings.push(`Skipped ${item.id}: exceeds pack token budget`);
+      return false;
+    }
+    tokensUsed += cost;
+    return true;
+  }
+  function needsFallback() {
+    return (route.gap || !attached.length) &&
+      (!enforceBudget || (attached.length < budget.maxSkillsEffective && tokensUsed < budget.budgetEffective));
+  }
 
   for (const item of route.selected) {
     const isProject = item.source === "project";
@@ -169,6 +231,7 @@ export async function packSkills(options = {}) {
       warnings.push(`Skipped ${item.id}: ${val.errors.join("; ")}`);
       continue;
     }
+    if (!admit(item)) continue;
     const skillFile = item.realPath || item.path;
     materializeSkillLink(skillFile, path.join(packDir, "skills", item.id));
     attached.push({
@@ -184,7 +247,7 @@ export async function packSkills(options = {}) {
   }
 
   // Fallback on missing capability / unfulfilled pins: try `gh skill` remote first if opted in.
-  if ((route.gap || !attached.length) && allowRemote) {
+  if (allowRemote && needsFallback()) {
     const remoteQuery = route.missingPins?.[0] || route.missingCapabilities.slice(0, 4).join(" ") || task;
     const remote = await searchRemoteSkills(remoteQuery, { limit: 3 });
     for (const hit of remote.results.slice(0, 2)) {
@@ -195,6 +258,8 @@ export async function packSkills(options = {}) {
         warnings.push(`Remote candidate ${repo}/${hit.name} rejected: ${fetched.error}`);
         continue;
       }
+      const remoteSkill = await loadSkill(path.join(fetched.dir, "SKILL.md"), "remote");
+      if (!remoteSkill || !admit(remoteSkill)) continue;
       const dest = path.join(packDir, "skills", fetched.slug);
       cpSync(fetched.dir, dest, { recursive: true });
       attached.push({
@@ -212,16 +277,18 @@ export async function packSkills(options = {}) {
   }
 
   // Zero-Claude on-demand synthesis when a gap remains and synthesis is explicitly enabled.
-  if ((route.gap || !attached.length) && allowSynthesize) {
+  if (allowSynthesize && needsFallback()) {
     const synth = await synthesizeSkill({
       task,
       kind,
       cwd,
       outDir: packDir,
+      home,
       backend: synthBackend,
       runSecurity,
     });
-    if (synth.ok) {
+    const generated = synth.ok && await loadSkill(synth.skillFile, "ephemeral-synth");
+    if (generated && admit(generated)) {
       materializeSkillLink(synth.skillFile, path.join(packDir, "skills", synth.slug));
       attached.push({
         id: synth.slug,
@@ -234,7 +301,7 @@ export async function packSkills(options = {}) {
         synthesized: true,
       });
       synthesized.push({ slug: synth.slug, path: synth.dir, backend: synth.backend, qualityScore: synth.validation.qualityScore });
-    } else {
+    } else if (!synth.ok) {
       warnings.push(`Synthesis failed: ${synth.error}`);
     }
   }
@@ -244,7 +311,26 @@ export async function packSkills(options = {}) {
   const claudePluginRoot = buildClaudePlugin(packDir, `pack-${path.basename(packDir)}`, attached);
   const launch = harnessLaunchSpec(harness, packDir, attached, claudePluginRoot, routedMdPath);
 
-  const incompletePins = route.missingPins.length > 0;
+  const missingPins = enforceBudget && Array.isArray(explicitSkills)
+    ? explicitSkills.map(slugify).filter((id) => id && !attached.some((item) => item.id === id))
+    : route.missingPins;
+  const incompletePins = missingPins.length > 0;
+  let conditionalMatches = [];
+  if (cwdResolved) {
+    try {
+      const { matched } = matchConditionalContext({ rootDir: cwdResolved, task, stackProfile: stack });
+      // Keep project instruction text out of usage logs and pack metadata.
+      conditionalMatches = matched.map(({ id, reason, pinned, bytes }) => ({ id, reason, pinned, bytes }));
+    } catch (err) {
+      warnings.push(`Conditional context unavailable: ${err.message}`);
+    }
+  }
+  const telemetry = {
+    ...budget,
+    tokensUsed,
+    synthesizedIds: synthesized.map((s) => s.slug),
+    conditionalMatches,
+  };
   const manifest = {
     version: 2,
     createdAt: new Date().toISOString(),
@@ -260,7 +346,8 @@ export async function packSkills(options = {}) {
     gap: attached.length === 0 || incompletePins,
     attached,
     synthesized,
-    missingPins: route.missingPins,
+    missingPins,
+    ...telemetry,
     warnings,
     spawnArgs: launch.spawnArgs,
     envOverrides: launch.envOverrides,
@@ -276,7 +363,7 @@ export async function packSkills(options = {}) {
       query: task,
       decision: manifest.decision,
       attachedIds: attached.map((a) => a.id),
-      synthesizedIds: synthesized.map((s) => s.slug),
+      ...telemetry,
     },
     home,
   );

@@ -1,11 +1,11 @@
 // Shared skill-vault health checks (`doctor`), `trim --dry-run`, `sync`, and `graduate`.
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { buildIndex, currentHome, getIndex, slugify } from "./lib.mjs";
-import { summarizeUsage } from "./usage.mjs";
+import { summarizeOutcomes, summarizeUsage } from "./usage.mjs";
 import { validateSkillDir } from "./validate.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -242,4 +242,109 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
     }
   }
   return { ok: true, name: slug, dest, validation };
+}
+
+// ---- Evolved-candidate lifecycle -------------------------------------------------------------
+// State-only ledger for skills drafted by `evolveSkill`: pending -> verified -> graduated, or
+// pending/verified -> demoted. Nothing here copies into any skill root; `graduated` means "security
+// and lift verified, eligible for an explicit `skill-router graduate`", never an automatic install.
+const CANDIDATE_NEXT = {
+  pending: ["verified", "demoted"],
+  verified: ["graduated", "demoted"],
+  graduated: [],
+  demoted: [],
+};
+const CANDIDATE_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+export function candidatesStatePath(home = null) {
+  return path.join(currentHome(home), ".local", "state", "skill-router", "candidates.json");
+}
+
+// A missing ledger is empty; an unreadable one throws so a corrupt file is never silently overwritten.
+function readCandidates(home) {
+  const file = candidatesStatePath(home);
+  if (!existsSync(file)) return { version: 1, candidates: {} };
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    throw new Error(`candidate ledger ${file} is unreadable: ${err.message}`);
+  }
+  if (!data || typeof data.candidates !== "object" || Array.isArray(data.candidates)) {
+    throw new Error(`candidate ledger ${file} has an unexpected shape`);
+  }
+  return data;
+}
+
+// ponytail: whole-file rewrite via temp+rename is atomic per write but last-writer-wins across processes;
+// add a lock only if concurrent evaluators ever contend.
+function writeCandidates(home, data) {
+  const file = candidatesStatePath(home);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  renameSync(tmp, file);
+}
+
+export function readCandidateStates(home = null) {
+  return readCandidates(home).candidates;
+}
+
+// `pending` (re)registers a candidate; every other state must follow CANDIDATE_NEXT from the stored state.
+export async function recordCandidateState(id, state, { home = null, dir = null, meta = null, reason = null } = {}) {
+  if (!CANDIDATE_ID_RE.test(String(id))) throw new Error(`invalid candidate id: ${JSON.stringify(id)}`);
+  if (state !== "pending" && !CANDIDATE_NEXT[state]) throw new Error(`invalid candidate state: ${JSON.stringify(state)}`);
+  const data = readCandidates(home);
+  const prev = data.candidates[id];
+  if (state !== "pending") {
+    if (!prev) throw new Error(`unknown candidate: ${id}`);
+    if (!CANDIDATE_NEXT[prev.state].includes(state)) throw new Error(`illegal candidate transition ${prev.state} -> ${state} for ${id}`);
+  }
+  const now = new Date().toISOString();
+  const history = [...(state === "pending" ? [] : prev.history), { state, ts: now, ...(reason ? { reason } : {}) }];
+  const rec = state === "pending"
+    ? { id, state, dir: dir ? path.resolve(dir) : null, meta: meta || {}, createdAt: now, updatedAt: now, history }
+    : { ...prev, state, updatedAt: now, history };
+  data.candidates[id] = rec;
+  writeCandidates(home, data);
+  return rec;
+}
+
+// Advances one candidate using outcomes.jsonl lift (usage.mjs) and a fresh strict validation of its staged bundle.
+//   demote:    uses >= minUses && lift < demoteBelow           (from pending or verified)
+//   verify:    pending + staged bundle re-passes the strict gate
+//   graduate:  verified + uses >= minUses && lift > 0 (+ the same fresh gate)
+// A bundle that fails the gate is demoted; a bundle that has vanished stays put (cannot verify, cannot trust).
+export async function evaluateCandidateLifecycle(id, { home = null, minUses = 2, demoteBelow = -0.15, allowMissingScanner = false } = {}) {
+  const rec = readCandidates(home).candidates[id];
+  if (!rec) return { ok: false, id, error: `unknown candidate: ${id}` };
+  // Only runs after this draft was registered count: re-evolving a slug must not inherit the old version's record.
+  const { bySkill } = await summarizeOutcomes(home, { since: rec.createdAt });
+  const stat = bySkill.get(id) || { uses: 0, lift: 0 };
+  const out = { ok: true, id, previous: rec.state, state: rec.state, transitioned: false, uses: stat.uses, lift: stat.lift, reason: null, validation: null };
+  const move = async (to, reason) => {
+    await recordCandidateState(id, to, { home, reason });
+    out.state = to;
+    out.transitioned = true;
+    out.reason = reason;
+  };
+
+  if (CANDIDATE_NEXT[rec.state].length === 0) return { ...out, reason: `${rec.state} is terminal` };
+  const enough = stat.uses >= minUses;
+  if (enough && stat.lift < demoteBelow) {
+    await move("demoted", `lift ${stat.lift.toFixed(3)} < ${demoteBelow} over ${stat.uses} uses`);
+    return out;
+  }
+  const wantsGraduation = rec.state === "verified" && enough && stat.lift > 0;
+  if (rec.state === "verified" && !wantsGraduation) return { ...out, reason: "awaiting lift evidence" };
+
+  if (!rec.dir || !existsSync(rec.dir)) return { ...out, reason: "candidate bundle missing; cannot verify" };
+  out.validation = await validateSkillDir(rec.dir, { runSecurity: true, strictSecurity: true, qualityFloor: 25, allowMissingScanner });
+  if (!out.validation.ok) {
+    await move("demoted", `revalidation failed: ${out.validation.errors.join("; ")}`);
+    return out;
+  }
+  if (rec.state === "pending") await move("verified", "passed strict validation");
+  if (enough && stat.lift > 0) await move("graduated", `lift ${stat.lift.toFixed(3)} > 0 over ${stat.uses} uses`);
+  return out;
 }

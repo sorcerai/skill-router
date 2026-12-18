@@ -64,6 +64,32 @@ OMP uses the `lib.mjs` next to its extension package, not `~/.claude/skill-route
 transport shells only. Both index and both tool bodies (`searchWithFallback`,
 `loadSkillById`) live in `lib.mjs`, so the two can't drift.
 
+## Skill evolution (`skill-router evolve`)
+
+Closed-loop, fail-closed drafting of a skill from failures. Lessons come from
+`--lessons-json '["..."]'` / `--lessons-file PATH` and from recent failures in
+`~/.local/state/skill-router/outcomes.jsonl`.
+
+```bash
+skill-router evolve "stabilise flaky CI tests" --out /tmp/evo --lessons-json '["db timeout in CI"]' \
+  --backend claude-sdk --max-tokens 1500 --json   # backends: auto (pi, then codex) | claude-sdk | codex | pi
+skill-router pack "<task>" --out DIR --quota-tier tight --context-window 32000 --difficulty easy --use-outcomes
+```
+
+- The draft is staged in a private dir under `--out`, promoted to `<out>/evolved/<slug>` only if
+  `validateSkillDir` (strict security, quality floor 25) **and** the token cap (default 1500) pass, and
+  deleted on any rejection. It refuses an `--out` inside `~/.claude`, `~/.gemini`, `~/.agents` or `~/.codex`.
+- The built-in static gate always blocks prompt-injection phrases, `exfiltrate`, a `$…KEY/TOKEN/SECRET`
+  sent in a curl/wget URL or body, `<system>` override tags, and links that escape the skill bundle —
+  with or without the `skillspector` binary. A missing scanner fails closed unless `--allow-missing-scanner`.
+- Accepted candidates are tracked in `~/.local/state/skill-router/candidates.json`
+  (`vault.mjs`: `recordCandidateState`, `evaluateCandidateLifecycle`):
+  `pending → verified → graduated` (≥2 uses and lift > 0, re-validated each step) or
+  `→ demoted` (≥2 uses and lift < −0.15). `graduated` is a state, not an install; copying a
+  skill into the vault stays an explicit `skill-router graduate`.
+- Backends: `claude-sdk` = headless `claude --print --model sonnet` (no tools/MCP/hooks), `codex` =
+  `codex exec -m gpt-6.3-astra -s read-only`. Library callers can inject `generator` to skip the LLM.
+
 ## Test
 
 ```bash
@@ -78,6 +104,8 @@ touching the machine's real library:
   and a shadowed vault duplicate.
 - `test-install.mjs` — `install.mjs` is idempotent, repairs a dangling link, and
   refuses to clobber anything else.
+- `test-evolve.mjs` — `evolveSkill` admission and fail-closed rejection, the candidate lifecycle,
+  and the `pack`/`evolve` CLI wiring, with fake `claude`/`codex` executables instead of live LLMs.
 - `test-audit.mjs` — every `audit.mjs` detector fires (malformed, dangling,
   shadowed, near-duplicate) and the walk terminates on a symlink cycle.
 

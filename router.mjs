@@ -173,19 +173,37 @@ export function scoreDoc(doc, ctx, corpus) {
   };
 }
 
+// Empirical prior from Bellwether outcomes (usage.mjs summarizeOutcomes().bySkill):
+// lift-per-kilotoken scaled to points clamped to [-3, +4] by sample confidence min(1, uses/5),
+// then weighted into confidence units (max +0.20 / min -0.15) so it nudges ranking without
+// overriding lexical evidence. Pinned skills never receive it.
+const OUTCOME_POINTS_PER_LIFT = 4;
+const OUTCOME_POINT_WEIGHT = 0.05;
+
+function outcomeAdjustment(stat) {
+  if (!stat || !(stat.uses >= 1)) return 0;
+  const points = Math.max(-3, Math.min(4, (stat.liftPerKTok || 0) * OUTCOME_POINTS_PER_LIFT * Math.min(1, stat.uses / 5)));
+  return Number((points * OUTCOME_POINT_WEIGHT).toFixed(4));
+}
+
 export function routeTask(query, itemsIterable, options = {}) {
   const minConfidence = options.minConfidence ?? DEFAULT_MIN_CONFIDENCE;
   const maxSkills = Math.max(1, Number(options.maxSkills ?? options.k ?? 4));
   const maxTokens = Math.max(500, Number(options.maxTokens ?? 8000));
   const ctx = parseQueryContext(query, options);
   const corpus = buildRouterCorpus(itemsIterable);
+  // Accept either the summarizeOutcomes() result or its bySkill Map; omitted -> no prior, byte-identical ranking.
+  const stats = options.outcomeStats || options.outcomesMap || null;
+  const outcomeBySkill = stats instanceof Map ? stats : stats?.bySkill instanceof Map ? stats.bySkill : null;
 
   const scored = [];
   const docById = new Map();
   for (const doc of corpus.docs) {
     docById.set(doc.item.id, doc);
     const { confidence, breakdown } = scoreDoc(doc, ctx, corpus);
-    if (confidence > 0 || ctx.explicitSkills.includes(doc.item.id)) {
+    const pinned = ctx.explicitSkills.includes(doc.item.id);
+    breakdown.outcome = pinned || !outcomeBySkill ? 0 : outcomeAdjustment(outcomeBySkill.get(doc.item.id));
+    if (confidence > 0 || pinned) {
       scored.push({
         id: doc.item.id,
         name: doc.item.name,
@@ -197,16 +215,18 @@ export function routeTask(query, itemsIterable, options = {}) {
         descriptionTokens: doc.item.descriptionTokens,
         confidence,
         breakdown,
-        pinned: ctx.explicitSkills.includes(doc.item.id),
+        pinned,
       });
     }
   }
 
   // Boost explicitly pinned skills to top while still reporting missing pins.
   const missingPins = ctx.explicitSkills.filter((id) => !docById.has(id));
+  // Rank on lexical confidence + empirical outcome prior; rounding keeps true ties on stable corpus order.
+  const rank = (c) => Number((c.confidence + c.breakdown.outcome).toFixed(4));
   scored.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    return b.confidence - a.confidence;
+    return rank(b) - rank(a);
   });
 
   const selected = [];

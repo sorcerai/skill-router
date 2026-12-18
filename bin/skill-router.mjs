@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Unified CLI for SkillRouter v2: route, context, pack, validate, synthesize, graduate, audit, audit-docs, doctor, trim, sync, mcp.
+// Unified CLI for SkillRouter v2: route, context, pack, validate, synthesize, evolve, graduate, audit, audit-docs, doctor, trim, sync, outcome, mcp.
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,23 +11,26 @@ import { buildIndex, getIndex } from "../lib.mjs";
 import { packSkills } from "../pack.mjs";
 import { auditDocs } from "../reachability.mjs";
 import { routeTask } from "../router.mjs";
-import { synthesizeSkill } from "../synthesize.mjs";
+import { SYNTH_BACKEND_CHOICES, evolveSkill, synthesizeSkill } from "../synthesize.mjs";
 import { validateSkillDir } from "../validate.mjs";
 import { graduateSkill, runDoctor, syncVault, trimDryRun } from "../vault.mjs";
+import { outcomesLogPath, recordOutcome, summarizeOutcomes } from "../usage.mjs";
 
 const USAGE = `skill-router v0.2.0 — modular skill routing and ephemeral pane packing
 
 Usage:
   skill-router route "<task>" [--kind K] [--harness H] [--cwd DIR] [--k N] [--min-confidence F] [--json]
   skill-router context [--cwd DIR] [--files a,b] [--task "..."] [--max-bytes N] [--json]
-  skill-router pack "<task>" --harness H --out DIR [--kind K] [--cwd DIR] [--skills a,b] [--max-skills N] [--max-tokens N] [--allow-remote] [--allow-synthesize] [--no-security] [--synth-backend auto|pi|codex] [--json]
+  skill-router pack "<task>" --harness H --out DIR [--kind K] [--cwd DIR] [--skills a,b] [--max-skills N] [--max-tokens N] [--context-window N] [--quota-tier tight|normal|abundant] [--difficulty trivial|easy|moderate|hard|very_hard] [--stack-profile TEXT] [--use-outcomes] [--allow-remote] [--allow-synthesize] [--no-security] [--synth-backend auto|claude-sdk|codex|pi] [--json]
   skill-router validate <skill-dir> [--security] [--strict-security] [--allow-missing-scanner] [--json]
-  skill-router synthesize "<task>" --out DIR [--slug NAME] [--kind K] [--cwd DIR] [--backend auto|pi|codex] [--no-security] [--allow-missing-scanner] [--json]
+  skill-router synthesize "<task>" --out DIR [--slug NAME] [--kind K] [--cwd DIR] [--backend auto|claude-sdk|codex|pi] [--no-security] [--allow-missing-scanner] [--json]
+  skill-router evolve "<task>" --out DIR [--lessons-json JSON | --lessons-file PATH] [--slug NAME] [--backend auto|claude-sdk|codex|pi] [--max-tokens N] [--home DIR] [--allow-missing-scanner] [--json]
   skill-router graduate <skill-dir> [--no-commit] [--push] [--allow-missing-scanner] [--json]
   skill-router audit-docs [dir] [--entry FILE]... [--scope DIR]... [--exclude GLOB]... [--why FILE] [--today YYYY-MM] [--receipts] [--json]
   skill-router doctor [--json]
   skill-router trim [--json]
   skill-router sync [--push] [--json]
+  skill-router outcome --passed true|false [--unit ID] [--run ID] [--harness H] [--model M] [--difficulty D] [--attached a,b] [--synthesized a,b] [--rework N] [--tokens N] [--duration-ms N] [--failure-code CODE] [--payload JSON] [--json]
   skill-router audit
   skill-router mcp
 `;
@@ -37,6 +41,39 @@ function emit(data, jsonMode, humanLines) {
   } else {
     console.log(humanLines.join("\n"));
   }
+}
+
+function usageError(message) {
+  console.error(`error: ${message}`);
+  process.exit(2);
+}
+
+// Absent -> undefined (so callers' defaults and legacy behavior are untouched); present-but-bad -> exit 2.
+// Blank input is rejected instead of coerced (Number("") === 0).
+function parseChoice(raw, choices, flag) {
+  if (raw === undefined) return undefined;
+  if (!choices.includes(raw)) usageError(`${flag} must be one of ${choices.join("|")}`);
+  return raw;
+}
+
+function parsePositiveInt(raw, flag) {
+  if (raw === undefined) return undefined;
+  const n = raw.trim() ? Number(raw) : NaN;
+  if (!Number.isInteger(n) || n <= 0) usageError(`${flag} must be a positive integer`);
+  return n;
+}
+
+// --lessons-json must be a JSON array of strings; --lessons-file may also be one lesson per line.
+function parseLessons(raw, { strictJson }) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    if (strictJson) usageError("--lessons-json must be a JSON array of strings");
+    return raw.split("\n").map((l) => l.trim()).filter(Boolean);
+  }
+  if (!Array.isArray(parsed) || !parsed.every((l) => typeof l === "string")) usageError("lessons must be a JSON array of strings");
+  return parsed;
 }
 
 async function runScript(relPath) {
@@ -67,7 +104,7 @@ const { values, positionals } = parseArgs({
     help: { type: "boolean", short: "h", default: false },
     json: { type: "boolean", default: false },
     kind: { type: "string" },
-    harness: { type: "string", default: "pi" },
+    harness: cmd === "outcome" ? { type: "string" } : { type: "string", default: "pi" },
     cwd: { type: "string" },
     out: { type: "string" },
     skills: { type: "string" },
@@ -94,6 +131,34 @@ const { values, positionals } = parseArgs({
     receipts: { type: "boolean", default: false },
     // Scoped to `context` only so legacy commands keep rejecting unknown flags.
     ...(cmd === "context" ? { files: { type: "string" }, task: { type: "string" }, "max-bytes": { type: "string" } } : {}),
+    // Scoped like `context` above so other commands keep rejecting these flags.
+    ...(cmd === "pack"
+      ? {
+          "context-window": { type: "string" },
+          "quota-tier": { type: "string" },
+          "stack-profile": { type: "string" },
+          "use-outcomes": { type: "boolean", default: false },
+        }
+      : {}),
+    ...(cmd === "pack" || cmd === "outcome" ? { difficulty: { type: "string" } } : {}),
+    ...(cmd === "evolve"
+      ? { "lessons-json": { type: "string" }, "lessons-file": { type: "string" }, home: { type: "string" } }
+      : {}),
+    ...(cmd === "outcome"
+      ? {
+          unit: { type: "string" },
+          run: { type: "string" },
+          model: { type: "string" },
+          attached: { type: "string" },
+          synthesized: { type: "string" },
+          passed: { type: "string" },
+          rework: { type: "string" },
+          tokens: { type: "string" },
+          "duration-ms": { type: "string" },
+          "failure-code": { type: "string" },
+          payload: { type: "string" },
+        }
+      : {}),
   },
 });
 
@@ -129,6 +194,10 @@ if (cmd === "route") {
   const explicitSkills = values.skills
     ? values.skills.split(",").map((s) => s.trim()).filter((s) => s && s !== "auto")
     : [];
+  const quotaTier = parseChoice(values["quota-tier"], ["tight", "normal", "abundant"], "--quota-tier");
+  const difficulty = parseChoice(values.difficulty, ["trivial", "easy", "moderate", "hard", "very_hard"], "--difficulty");
+  const contextWindowTokens = parsePositiveInt(values["context-window"], "--context-window");
+  const outcomeStats = values["use-outcomes"] ? await summarizeOutcomes() : undefined;
   const manifest = await packSkills({
     task,
     harness: values.harness,
@@ -137,12 +206,17 @@ if (cmd === "route") {
     outDir: values.out,
     explicitSkills,
     maxSkills: values["max-skills"] ? Number(values["max-skills"]) : 4,
-    maxTokens: values["max-tokens"] ? Number(values["max-tokens"]) : 8000,
+    maxTokens: parsePositiveInt(values["max-tokens"], "--max-tokens") ?? 8000,
     minConfidence: values["min-confidence"] ? Number(values["min-confidence"]) : 0.35,
     allowRemote: values["allow-remote"],
     allowSynthesize: values["allow-synthesize"],
     runSecurity: !values["no-security"],
     synthBackend: values["synth-backend"],
+    quotaTier,
+    difficulty,
+    contextWindowTokens,
+    stackProfile: values["stack-profile"],
+    outcomeStats,
   });
   emit(manifest, values.json, [
     `packDir=${manifest.packDir} decision=${manifest.decision} confidence=${manifest.confidence}`,
@@ -186,6 +260,49 @@ if (cmd === "route") {
   emit(res, values.json, [
     res.ok ? `SYNTHESIZED ${res.slug} -> ${res.skillFile} (${res.backend})` : `FAILED: ${res.error}`,
   ]);
+  if (!res.ok) process.exit(1);
+} else if (cmd === "evolve") {
+  const task = positionals.join(" ").trim();
+  if (!task || !values.out) usageError("evolve requires `<task>` and `--out DIR`");
+  if (values["lessons-json"] !== undefined && values["lessons-file"] !== undefined) {
+    usageError("pass only one of --lessons-json / --lessons-file");
+  }
+  if (!SYNTH_BACKEND_CHOICES.includes(values.backend)) usageError(`--backend must be one of ${SYNTH_BACKEND_CHOICES.join("|")}`);
+  const maxTokens = parsePositiveInt(values["max-tokens"], "--max-tokens");
+  let failureLessons = [];
+  if (values["lessons-json"] !== undefined) {
+    failureLessons = parseLessons(values["lessons-json"], { strictJson: true });
+  } else if (values["lessons-file"] !== undefined) {
+    let raw;
+    try {
+      raw = readFileSync(values["lessons-file"], "utf8");
+    } catch (err) {
+      usageError(`cannot read --lessons-file: ${err.message}`);
+    }
+    failureLessons = parseLessons(raw, { strictJson: false });
+  }
+  const res = await evolveSkill({
+    task,
+    failureLessons,
+    outDir: values.out,
+    slug: values.slug || null,
+    backend: values.backend,
+    maxTokens,
+    home: values.home ? path.resolve(values.home) : null,
+    allowMissingScanner: values["allow-missing-scanner"],
+    kind: values.kind || "code",
+    cwd: values.cwd ? path.resolve(values.cwd) : null,
+  });
+  emit(
+    res,
+    values.json,
+    res.ok
+      ? [
+          `EVOLVED ${res.slug} -> ${res.dir} (${res.tokens}/${res.candidateMeta.maxTokens} tok, ${res.candidateMeta.backend}, state=pending)`,
+          ...res.validation.warnings.map((w) => `  warn: ${w}`),
+        ]
+      : [`REJECTED ${res.slug}: ${res.rejectedReason}`],
+  );
   if (!res.ok) process.exit(1);
 } else if (cmd === "graduate") {
   const dir = positionals[0];
@@ -252,6 +369,68 @@ if (cmd === "route") {
   const res = await syncVault({ push: values.push });
   emit(res, values.json, [res.ok ? `SYNCED ${res.repo}: ${res.pull || "ok"}` : `SYNC FAILED: ${res.error}`]);
   if (!res.ok) process.exit(1);
+} else if (cmd === "outcome") {
+  // Record one Bellwether run outcome. Flags override --payload; omitted fields default.
+  let payload = {};
+  if (values.payload) {
+    try {
+      payload = JSON.parse(values.payload);
+    } catch {
+      payload = null;
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      console.error("error: --payload must be a JSON object");
+      process.exit(2);
+    }
+  }
+  const flags = {
+    unitId: values.unit,
+    runId: values.run,
+    harness: values.harness,
+    model: values.model,
+    difficulty: values.difficulty,
+    attachedIds: values.attached,
+    synthesizedIds: values.synthesized,
+    passed: values.passed,
+    reworkRounds: values.rework,
+    tokensUsed: values.tokens,
+    durationMs: values["duration-ms"],
+    failureCode: values["failure-code"],
+  };
+  const entry = { ...payload, ...Object.fromEntries(Object.entries(flags).filter(([, v]) => v !== undefined)) };
+  const passed = String(entry.passed ?? "").toLowerCase();
+  if (passed !== "true" && passed !== "false") {
+    console.error("error: outcome requires --passed true|false");
+    process.exit(2);
+  }
+  // Blank input is rejected instead of coerced (Number("") === 0).
+  const nonNegInt = (v, name) => {
+    const n = typeof v === "number" || typeof v === "string" ? Number(v) : NaN;
+    if (!Number.isInteger(n) || n < 0) {
+      console.error(`error: ${name} must be a nonnegative integer`);
+      process.exit(2);
+    }
+    return n;
+  };
+  const csv = (v) => (typeof v === "string" ? v.split(",").map((s) => s.trim()).filter(Boolean) : Array.isArray(v) ? v : []);
+  const row = {
+    unitId: entry.unitId || null,
+    runId: entry.runId || null,
+    harness: entry.harness || null,
+    model: entry.model || null,
+    difficulty: entry.difficulty || null,
+    attachedIds: csv(entry.attachedIds),
+    synthesizedIds: csv(entry.synthesizedIds),
+    passed: passed === "true",
+    reworkRounds: nonNegInt(entry.reworkRounds ?? 0, "--rework"),
+    tokensUsed: nonNegInt(entry.tokensUsed ?? 0, "--tokens"),
+    durationMs: nonNegInt(entry.durationMs ?? 0, "--duration-ms"),
+    failureCode: entry.failureCode || null,
+  };
+  const log = outcomesLogPath();
+  const ok = await recordOutcome(row);
+  emit({ ok, log, entry: row }, values.json, [ok ? `RECORDED ${row.unitId ?? "-"}/${row.runId ?? "-"} passed=${row.passed} -> ${log}` : `FAILED: could not append ${log}`]);
+  if (!ok) process.exit(1);
 } else if (cmd === "context") {
   // Blank input is rejected instead of coerced (Number("") === 0); an explicit 0 stays valid.
   const rawMax = values["max-bytes"];

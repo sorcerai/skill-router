@@ -203,6 +203,17 @@ try {
   assert.deepEqual(pathsOf(migrate), [".claude/rules/migrate.md"], "indentationless task_match sequence must be accepted (F4)");
   assert.equal(migrate.matched[0].reason, "task:migrate");
   assert.deepEqual(match({ files: [], task: "refactor helpers" }).matched, []);
+  const stackOnly = match({ task: "refactor helpers", stackProfile: "Node / RELEASE tooling" });
+  assert.deepEqual(pathsOf(stackOnly), [".claude/rules/deploy.md"]);
+  assert.equal(stackOnly.matched[0].reason, "stack:release");
+  assert.deepEqual(match({ task: "release", stackProfile: "deploy" }).matched.map((m) => m.reason), ["task:release"]);
+  assert.deepEqual(
+    match({ files: ["a.crlf"], task: "crlf", stackProfile: "crlf" }),
+    match({ files: ["a.crlf"] }),
+    "path matches take precedence over both task and stack keywords",
+  );
+  assert.deepEqual(match({ stackProfile: "billing/stripe.ts" }).matched, [], "stack text is not a file path");
+  assert.deepEqual(match({ stackProfile: "release", maxBytes: 2 }).matched, []);
   assert.deepEqual(match({ files: ["billing/stripe.ts"], task: "" }).matched.map((m) => m.path), paths, "root-level local must not match on files alone (F2)");
 
   // 6. maxBytes bounding: no mid-fragment split while anything fits; oversized first fragment is truncated with a marker.

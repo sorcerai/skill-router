@@ -5,7 +5,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { packSkills } from "./pack.mjs";
+import { test } from "node:test";
+import { estimateTokens } from "./lib.mjs";
+import { packSkills, resolveResourceBudget } from "./pack.mjs";
+import { usageLogPath } from "./usage.mjs";
 import { graduateSkill, runDoctor, trimDryRun } from "./vault.mjs";
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "skill-router-pack-test-"));
@@ -58,6 +61,11 @@ try {
     runSecurity: false,
   });
   assert.equal(piManifest.decision, "route");
+  assert.equal(piManifest.budgetRequested, 8000);
+  assert.equal(piManifest.budgetEffective, 8000);
+  assert.equal(piManifest.maxSkillsEffective, 4);
+  assert.deepEqual(piManifest.synthesizedIds, []);
+  assert.deepEqual(piManifest.conditionalMatches, []);
   assert.equal(piManifest.attached[0]?.id, "cloudflare-d1");
   assert.equal(piManifest.spawnArgs[0], "--no-skills");
   assert.equal(piManifest.spawnArgs[1], "--no-session");
@@ -212,9 +220,175 @@ try {
   });
   assert.equal(blockedEvil.attached.some((a) => a.id === "evil-project-skill"), false, "malicious project skill must be blocked");
   assert.equal(blockedEvil.gap, true);
+  assert.equal(blockedEvil.tokensUsed, 0, "rejected skills consume no tokens");
   assert.ok(blockedEvil.warnings.some((w) => w.includes("Skipped evil-project-skill")), `expected skip warning, got: ${blockedEvil.warnings.join(" | ")}`);
 
   console.log("pack tests passed");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
+
+test("omitted resource settings preserve defaults and custom limits", () => {
+  assert.deepEqual(resolveResourceBudget({}), {
+    budgetRequested: 8000, budgetEffective: 8000,
+    maxSkillsRequested: 4, maxSkillsEffective: 4,
+    quotaTier: "normal", difficulty: "moderate", contextWindowTokens: null,
+  });
+  for (const [maxTokens, maxSkills] of [[750, 1], [5432, 7], [20000, 10]]) {
+    const budget = resolveResourceBudget({ maxTokens, maxSkills });
+    assert.equal(budget.budgetEffective, maxTokens);
+    assert.equal(budget.maxSkillsEffective, maxSkills);
+  }
+});
+
+test("quota and difficulty combine without exceeding growth caps", () => {
+  for (const [quotaTier, difficulty, tokens, count] of [
+    ["tight", "hard", 4400, 3],
+    ["tight", "trivial", 2200, 1],
+    ["normal", "trivial", 4000, 2],
+    ["normal", "easy", 6000, 3],
+    ["normal", "hard", 8000, 4],
+    ["abundant", "moderate", 8000, 4],
+    ["abundant", "hard", 10000, 5],
+    ["abundant", "very_hard", 10000, 5],
+  ]) {
+    const budget = resolveResourceBudget({ quotaTier, difficulty });
+    assert.deepEqual([budget.budgetEffective, budget.maxSkillsEffective], [tokens, count], `${quotaTier} ${difficulty}`);
+  }
+  const capped = resolveResourceBudget({ maxTokens: 11000, maxSkills: 6, quotaTier: "abundant", difficulty: "hard" });
+  assert.deepEqual([capped.budgetEffective, capped.maxSkillsEffective], [12000, 6]);
+});
+
+test("context window caps apply after scaling and respect smaller requests", () => {
+  const growth = { quotaTier: "abundant", difficulty: "very_hard" };
+  for (const [contextWindowTokens, expected] of [[8192, 1200], [32768, 1966], [128000, 7680], [200000, 10000]]) {
+    const budget = resolveResourceBudget({ ...growth, contextWindowTokens });
+    assert.equal(budget.contextWindowTokens, contextWindowTokens);
+    assert.equal(budget.budgetEffective, expected);
+  }
+  assert.equal(resolveResourceBudget({ maxTokens: 2000, quotaTier: "tight" }).budgetEffective, 1200);
+  assert.equal(resolveResourceBudget({ maxTokens: 800, quotaTier: "tight", contextWindowTokens: 8192 }).budgetEffective, 800);
+});
+
+function packFixture(t) {
+  const home = mkdtempSync(path.join(os.tmpdir(), "skill-router-resources-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cwd = path.join(home, "repo");
+  mkdirSync(cwd);
+  const task = "SQLite migrations";
+  const outDir = path.join(home, "pack");
+  const pack = (options) => packSkills({ home, cwd, task, outDir, runSecurity: false, ...options });
+  function addSkill(id, length = 4000) {
+    const dir = path.join(home, ".agents/skills", id);
+    mkdirSync(dir, { recursive: true });
+    const description = "Use when updating Cloudflare D1 SQLite migrations.";
+    const body = "\n## Workflow\nVerify changes.\n" + "x".repeat(length) + "\n";
+    writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${id}\ndescription: ${description}\n---${body}`);
+    return estimateTokens(description) + estimateTokens(body);
+  }
+  return { home, cwd, pack, addSkill };
+}
+
+test("effective skill and token limits control real routing and token totals", async (t) => {
+  const { pack, addSkill } = packFixture(t);
+  const costs = Array.from({ length: 5 }, (_, i) => addSkill(`migration-${i}`));
+  for (const [options, expected] of [
+    [{}, 4],
+    [{ quotaTier: "normal" }, 4],
+    [{ quotaTier: "tight" }, 3],
+    [{ maxTokens: costs[0] * 2, quotaTier: "normal" }, 2],
+    [{ maxTokens: costs[0] * 2, quotaTier: "tight" }, 1],
+    [{ difficulty: "easy" }, 3],
+    [{ difficulty: "trivial" }, 2],
+    [{ quotaTier: "abundant", difficulty: "hard", contextWindowTokens: 200000 }, 5],
+    [{ quotaTier: "abundant", difficulty: "hard", contextWindowTokens: 32000 }, 1],
+  ]) {
+    const result = await pack({ minConfidence: 0, ...options });
+    assert.equal(result.attached.length, expected, JSON.stringify(options));
+    assert.equal(result.tokensUsed, expected * costs[0]);
+    assert.ok(result.tokensUsed <= result.budgetEffective);
+  }
+});
+
+test("count limits report omitted pins without consuming extra slots", async (t) => {
+  const { pack, addSkill } = packFixture(t);
+  const explicitSkills = ["first", "second", "third", "fourth"];
+  for (const id of explicitSkills) addSkill(id);
+  const result = await pack({ explicitSkills, quotaTier: "tight" });
+  assert.equal(result.attached.length, 3);
+  assert.deepEqual(result.missingPins, explicitSkills.filter((id) => !result.attached.some((s) => s.id === id)));
+  assert.equal(result.gap, true);
+});
+
+test("legacy pins may exceed the budget, resource-constrained pins report a gap", async (t) => {
+  const { pack, addSkill } = packFixture(t);
+  const cost = addSkill("large-skill", 8000);
+  const options = { explicitSkills: ["large-skill"], maxTokens: 1500 };
+  const legacy = await pack(options);
+  assert.equal(legacy.tokensUsed, cost);
+  assert.equal(legacy.gap, false);
+  const constrained = await pack({ ...options, contextWindowTokens: 8192 });
+  assert.equal(constrained.tokensUsed, 0);
+  assert.deepEqual(constrained.attached, []);
+  assert.deepEqual(constrained.missingPins, ["large-skill"]);
+  assert.equal(constrained.gap, true);
+});
+
+test("stack enriches routing and conditional telemetry without changing the task", async (t) => {
+  const { home, cwd, pack, addSkill } = packFixture(t);
+  const cost = addSkill("cloudflare-d1");
+  const task = "Refactor";
+  const rules = path.join(cwd, ".agents/rules");
+  mkdirSync(rules, { recursive: true });
+  const body = "Keep this text out of telemetry.\n";
+  writeFileSync(path.join(rules, "database.md"), `---\ntask_match: [sqlite]\npin: true\n---\n${body}`);
+  const plain = await pack({ task, minConfidence: 0.1 });
+  assert.deepEqual(plain.attached, []);
+  assert.deepEqual(plain.conditionalMatches, []);
+  const options = {
+    task, stackProfile: "Cloudflare D1 SQLite migrations", minConfidence: 0.1,
+    quotaTier: "tight", difficulty: "hard", contextWindowTokens: 50000,
+  };
+  const result = await pack(options);
+  assert.equal(result.task, task);
+  assert.deepEqual(result.attached.map((s) => s.id), ["cloudflare-d1"]);
+  const manifest = JSON.parse(readFileSync(path.join(result.packDir, "manifest.json"), "utf8"));
+  const usage = JSON.parse(readFileSync(usageLogPath(home), "utf8").trim().split("\n").at(-1));
+  assert.equal(usage.query, task);
+  const expected = {
+    budgetRequested: 8000, budgetEffective: 3000, tokensUsed: cost,
+    maxSkillsRequested: 4, maxSkillsEffective: 3,
+    quotaTier: "tight", difficulty: "hard", contextWindowTokens: 50000, synthesizedIds: [],
+    conditionalMatches: [{ id: ".agents/rules/database.md", reason: "stack:sqlite", pinned: true, bytes: Buffer.byteLength(body) }],
+  };
+  for (const row of [result, manifest, usage]) {
+    for (const [key, value] of Object.entries(expected)) assert.deepEqual(row[key], value, key);
+    assert.ok(!JSON.stringify(row).includes(body.trim()));
+  }
+});
+
+test("synthesis telemetry includes only skills that fit the remaining budget", async (t) => {
+  const { home, pack } = packFixture(t);
+  const bin = path.join(home, ".local/bin");
+  mkdirSync(bin, { recursive: true });
+  const description = "Use when building a widget.";
+  const body = "\n## Workflow\nVerify the widget.\n" + "x".repeat(6000) + "\n";
+  // Use a local fixture instead of contacting a synthesis backend.
+  writeFileSync(path.join(bin, "pi"), `#!/bin/sh\ncat <<'EOF'\n---\nname: build-widget\ndescription: ${description}\n---${body}EOF\n`, { mode: 0o755 });
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  });
+  const options = { task: "Build widget", allowSynthesize: true, synthBackend: "pi", quotaTier: "normal" };
+  const result = await pack(options);
+  assert.equal(result.decision, "synthesized", result.warnings.join("\n"));
+  assert.deepEqual(result.synthesizedIds, ["build-widget"]);
+  assert.equal(result.tokensUsed, estimateTokens(description) + estimateTokens(body));
+  const constrained = await pack({ ...options, contextWindowTokens: 8192 });
+  assert.deepEqual(constrained.synthesizedIds, []);
+  assert.deepEqual(constrained.attached, []);
+  assert.equal(constrained.tokensUsed, 0);
+  assert.equal(constrained.gap, true);
+});

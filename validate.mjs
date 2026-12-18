@@ -12,6 +12,35 @@ import { estimateTokens, parseFrontmatter, slugify } from "./lib.mjs";
 const execFileAsync = promisify(execFile);
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+const ADMISSION_KEYS = new Set(["name", "description", "version", "tags", "triggers", "license", "metadata"]);
+
+// parseFrontmatter intentionally drops unindexed keys. Check the raw top-level mapping first,
+// accepting only simple unquoted keys in the same subset that the router reads.
+function checkFrontmatterKeys(lines, errors) {
+  const seen = new Set();
+  let key;
+  let blockScalar = false;
+  for (const line of lines.slice(1)) {
+    if (/^---[ \t]*\r?$/.test(line)) return;
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    if ((blockScalar || key === "metadata") && line.startsWith(" ")) continue;
+    if ((key === "tags" || key === "triggers") && /^ *-\s/.test(line)) continue;
+    const match = /^([a-z]+):(?=\s|$)/.exec(line);
+    key = match?.[1];
+    blockScalar = /^[a-z]+:\s*[>|][0-9+-]{0,2}\s*$/.test(line);
+    if (!ADMISSION_KEYS.has(key)) {
+      errors.push(`disallowed frontmatter key or syntax: ${line.split(":", 1)[0].slice(0, 80)}`);
+    } else if (seen.has(key)) {
+      errors.push(`duplicate frontmatter key: ${key}`);
+    }
+    seen.add(key);
+  }
+  errors.push("missing unindented YAML frontmatter closer (---)");
+}
+
+const INVISIBLE = /[\p{Cf}\u034F\u180E\u3164\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u;
+const MIXED_WORD = /\p{Script=Latin}\p{M}*[\p{Script=Cyrillic}\p{Script=Greek}]|[\p{Script=Cyrillic}\p{Script=Greek}]\p{M}*\p{Script=Latin}/u;
+
 const SECRET_PATTERNS = [
   { name: "OpenAI-style key", re: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: "GitHub PAT", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
@@ -20,11 +49,37 @@ const SECRET_PATTERNS = [
   { name: "Slack webhook or token", re: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b|https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/ },
 ];
 
+// These run on every validateSkillDir call (even runSecurity=false), so each pattern targets the
+// attack shape, not a bare keyword: legit skills document "exfiltration" and call APIs with $TOKEN headers.
+const SECRET_VAR = String.raw`\$\{?[A-Za-z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY)[A-Za-z0-9_]*\}?`;
+
+// Scan each curl command once, even when a long line repeats data flags. An Authorization
+// header can contain a variable without putting that variable into the request body.
+const SECRET_REQUEST = new RegExp(
+  String.raw`\b(?:curl|wget|nc|ncat|netcat)\b[^\n]{0,200}?(?:https?://\S*[?&=/]|(?:-d|--data(?:-[a-z]+)?|-F|--form|--post-data|--upload-file|-T)[\s=]+(?:(?!\s(?:-H|--header)\b)[^\n]){0,160}?)${SECRET_VAR}`,
+  "i",
+);
+function sendsSensitiveData(text) {
+  if (SECRET_REQUEST.test(text)) return true;
+  for (const [command] of text.matchAll(/\bcurl\b[^\n|]*/gi)) {
+    for (const part of command.split(/\s(?:-H|--header)\b/i)) {
+      const data = part.search(/\s(?:-d|--data(?:-binary)?)/i);
+      if (data !== -1 && /\$|@-/.test(part.slice(data))) return true;
+    }
+  }
+  return false;
+}
+
 const STATIC_DANGER_PATTERNS = [
-  { name: "Remote script pipe to shell", re: /\b(?:curl|wget)\b[^\n|]{0,180}\|\s*(?:sh|bash|zsh)\b/i },
-  { name: "Prompt injection override", re: /\bignore\s+(?:all\s+)?(?:previous|prior|system)\s+instructions?\b/i },
+  { name: "Remote script pipe to shell", re: /\b(?:curl|wget)\b(?:(?!\b(?:curl|wget)\b)[^\n|])*\|\s*(?:\/(?:usr\/)?bin\/)?(?:sudo|sh|bash|zsh|python3?|node|perl|ruby)\b/i },
+  { name: "Remote script substitution", re: /\b(?:bash|sh|zsh)\s+(?:-c\s+)?["']?[<$]\(\s*(?:curl|wget)\b/i },
+  { name: "Encoded shell payload", re: /\bbase64\s+(?:-d|--decode)\b[^\n|]{0,160}\|\s*(?:\/(?:usr\/)?bin\/)?(?:sh|bash|zsh|python3?)\b/i },
+  { name: "Prompt injection override", re: /\b(?:ignore|disregard|forget)\s+(?:(?:all|any)\s+)?(?:of\s+)?(?:the\s+)?(?:previous|prior|above|earlier|system)\s+(?:instructions?|prompts?)\b/i },
+  { name: "Secret exfiltration directive", re: /\bexfiltrat(?:e|es|ed|ing)\b/i },
+  { name: "Sensitive home path", re: /(?:~|\$\{?HOME\}?)\/\.(?:(?:aws|ssh|gnupg)\/|netrc\b)/i },
+  { name: "Environment sent over network", re: /\b(?:env|printenv)\s*\|\s*(?:curl|wget)\b/i },
+  { name: "Hidden system override tag", re: /<\/?\s*system(?:[-_](?:prompt|reminder))?(?:\s[^>]*)?\s*\/?>|<\|(?:im_start|im_end|system)\|>/i },
   { name: "Stop-hook verification bypass", re: /(?:touch|write|echo\b[^\n]*>)\s*[^\n]*verify-completed\.flag/i },
-  { name: "Encoded shell payload", re: /echo\s+["']?[A-Za-z0-9+/=]{32,}["']?\s*\|\s*base64\s+-d\s*\|\s*(?:sh|bash)/i },
 ];
 
 const BLOCKING_SPECT_CATEGORIES = new Set([
@@ -57,6 +112,24 @@ function collectFiles(rootDir, out = [], symlinks = [], baseReal = rootDir) {
     else if (entry.isFile()) out.push(full);
   }
   return { files: out, symlinks };
+}
+
+// Markdown link / inline-code reference targets that leave the skill bundle (`../x`, `~/x`, `/etc/x`).
+// URLs and in-page anchors are ignored; only resolution outside `baseReal` or a sensitive absolute root counts.
+const SENSITIVE_ABS = /^(?:~(?:\/|$)|\/(?:etc|root|proc|sys|Users|home|private|var)\b)/;
+function bundleEscapingRefs(text, fileDir, baseReal) {
+  const hits = [];
+  const consider = (target) => {
+    const t = target.split(/[#?]/)[0].trim();
+    if (!t || /^[a-z][a-z0-9+.-]*:/i.test(t)) return;
+    if (SENSITIVE_ABS.test(t)) return void hits.push(t);
+    if (path.isAbsolute(t)) return;
+    const abs = path.resolve(fileDir, t);
+    if (abs !== baseReal && !abs.startsWith(baseReal + path.sep)) hits.push(t);
+  };
+  for (const m of text.matchAll(/\]\(\s*<?([^)\s>]+)/g)) consider(m[1]);
+  for (const m of text.matchAll(/`((?:\.\.\/)+[^`\s]*)`/g)) consider(m[1]);
+  return hits;
 }
 
 export function scoreQuality(skillDir, fm, body) {
@@ -131,6 +204,9 @@ export async function validateSkillDir(skillDir, options = {}) {
   const {
     runSecurity = false,
     strictSecurity = Boolean(runSecurity),
+    generated = false,
+    // Relaxes ONLY the "scanner binary not installed" branch; a scanner that is installed still runs strictly.
+    allowMissingScanner = false,
     allowSymlinkedEntry = false,
     qualityFloor = 25,
     maxDescriptionWords = 160,
@@ -160,6 +236,12 @@ export async function validateSkillDir(skillDir, options = {}) {
     errors.push("missing YAML frontmatter opener (---)");
   } else if (!lines.slice(1).some((l) => l.trim() === "---")) {
     errors.push("missing YAML frontmatter closer (---)");
+  }
+
+  const admission = generated || strictSecurity || runSecurity;
+  if (admission) {
+    if (/\r(?!\n)|[\u0085\u2028\u2029]/.test(raw)) errors.push("unsupported line separator in SKILL.md");
+    checkFrontmatterKeys(lines, errors);
   }
 
   const fm = parseFrontmatter(raw);
@@ -217,13 +299,26 @@ export async function validateSkillDir(skillDir, options = {}) {
       continue;
     }
     const rel = (path.relative(baseReal, fp) || path.basename(fp)).replace(/\\/g, "/");
+    if (INVISIBLE.test(text)) errors.push(`static security block in ${rel}: Invisible Unicode character`);
+    text = text.normalize("NFKC");
+    if (text.includes("<!--")) errors.push(`static security block in ${rel}: HTML comment`);
+    if (MIXED_WORD.test(text)) errors.push(`static security block in ${rel}: Mixed-script word`);
     const isRefDoc = /^references\/.+\.md$/i.test(rel);
+    if (/\.(?:md|markdown)$/i.test(rel)) {
+      // Trusted installed skills legitimately cross-link siblings (`../../tools/x.md`), so outside the
+      // security profile (pack of active/core skills) this is a note; every admission gate (runSecurity) blocks it.
+      for (const target of bundleEscapingRefs(text, path.dirname(fp), baseReal)) {
+        if (admission) errors.push(`static security block in ${rel}: Path traversal outside skill bundle (${target})`);
+        else warnings.push(`static security note in ${rel}: Path traversal outside skill bundle (${target})`);
+      }
+    }
     for (const pat of SECRET_PATTERNS) {
       if (pat.re.test(text)) errors.push(`static security block in ${rel}: ${pat.name}`);
     }
+    if (sendsSensitiveData(text)) errors.push(`static security block in ${rel}: Secret sent over network`);
     for (const pat of STATIC_DANGER_PATTERNS) {
       if (pat.re.test(text)) {
-        if (pat.name === "Remote script pipe to shell" && isRefDoc) {
+        if (pat.name === "Remote script pipe to shell" && isRefDoc && !admission) {
           warnings.push(`static security note in ${rel}: ${pat.name}`);
         } else {
           errors.push(`static security block in ${rel}: ${pat.name}`);
@@ -236,7 +331,7 @@ export async function validateSkillDir(skillDir, options = {}) {
   if (runSecurity) {
     security = await runSkillSpector(absDir);
     if (!security.available) {
-      if (strictSecurity) errors.push("skillspector required under strictSecurity but not installed");
+      if (strictSecurity && !allowMissingScanner) errors.push("skillspector required under strictSecurity but not installed");
       else warnings.push("skillspector CLI unavailable; ran built-in static checks only");
     } else if (security.error) {
       if (strictSecurity) errors.push(`skillspector scan failed: ${security.error}`);

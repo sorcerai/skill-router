@@ -96,7 +96,7 @@ function truncateToBytes(text, maxBytes) {
   return out;
 }
 
-function walk(dir, realRoot, rel, out) {
+function walk(dir, realRoot, rel, out, rulesOnly) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -108,8 +108,10 @@ function walk(dir, realRoot, rel, out) {
   for (const e of entries) {
     const abs = path.join(dir, e.name);
     const relPath = rel ? `${rel}/${e.name}` : e.name;
+    // Task-only callers (including pack) cannot match directory-scoped files.
+    if (rulesOnly && !RULE_DIRS.some((d) => d === relPath || d.startsWith(relPath + "/") || relPath.startsWith(d + "/"))) continue;
     if (e.isDirectory()) {
-      if (!SKIP_DIRS.has(e.name)) walk(abs, realRoot, relPath, out);
+      if (!SKIP_DIRS.has(e.name)) walk(abs, realRoot, relPath, out, rulesOnly);
       continue;
     }
     if (!(e.isFile() || e.isSymbolicLink())) continue;
@@ -131,15 +133,16 @@ function walk(dir, realRoot, rel, out) {
  *  - kind "rule":  markdown under .agents/rules/ or .claude/rules/ with `paths:`/`task_match:`.
  * Symlink targets outside the resolved root are ignored.
  */
-export function discoverConditionalFragments(rootDir) {
+export function discoverConditionalFragments(rootDir, { rulesOnly = false } = {}) {
   const realRoot = realpathSync(rootDir);
   const files = [];
-  walk(rootDir, realRoot, "", files);
+  walk(rootDir, realRoot, "", files, rulesOnly);
   const frags = [];
   for (const { abs, relPath } of files) {
     const dir = path.posix.dirname(relPath);
     const name = path.posix.basename(relPath);
     if (LOCAL_FILES.has(name) && dir !== ".") {
+      if (rulesOnly) continue;
       frags.push({
         id: relPath,
         path: relPath,
@@ -194,12 +197,13 @@ function compareSpecificity(a, b) {
  * splitting a fragment unless the first one alone exceeds the budget (then it is truncated with a marker
  * that fits, or omitted when not even "..." fits).
  */
-export function matchConditionalContext({ rootDir, files = [], task = "", maxBytes = 8192 }) {
+export function matchConditionalContext({ rootDir, files = [], task = "", stackProfile = "", maxBytes = 8192 }) {
   if (!Number.isInteger(maxBytes) || maxBytes < 0) throw new TypeError("maxBytes must be a nonnegative integer");
   const normFiles = files.map((f) => String(f).replace(/^\.\//, ""));
   const taskText = String(task ?? "").toLowerCase();
+  const stackText = String(stackProfile ?? "").toLowerCase();
   const hits = [];
-  for (const frag of discoverConditionalFragments(rootDir)) {
+  for (const frag of discoverConditionalFragments(rootDir, { rulesOnly: !normFiles.length })) {
     let reason = null;
     let spec = 0;
     if (frag.kind === "local") {
@@ -225,10 +229,12 @@ export function matchConditionalContext({ rootDir, files = [], task = "", maxByt
         spec = bestSpec;
       } else {
         const kw = frag.taskMatch.find((k) => taskText.includes(k.toLowerCase()));
-        if (kw) {
-          reason = `task:${kw}`;
-          spec = KEYWORD_SPEC;
+        if (kw) reason = `task:${kw}`;
+        else if (stackText) {
+          const stackKw = frag.taskMatch.find((k) => stackText.includes(k.toLowerCase()));
+          if (stackKw) reason = `stack:${stackKw}`;
         }
+        spec = KEYWORD_SPEC;
       }
     }
     if (reason) hits.push({ frag, reason, spec });
