@@ -84,11 +84,55 @@ skill-router pack "<task>" --out DIR --quota-tier tight --context-window 32000 -
   with or without the `skillspector` binary. A missing scanner fails closed unless `--allow-missing-scanner`.
 - Accepted candidates are tracked in `~/.local/state/skill-router/candidates.json`
   (`vault.mjs`: `recordCandidateState`, `evaluateCandidateLifecycle`):
-  `pending → verified → graduated` (≥2 uses and lift > 0, re-validated each step) or
-  `→ demoted` (≥2 uses and lift < −0.15). `graduated` is a state, not an install; copying a
-  skill into the vault stays an explicit `skill-router graduate`.
+  Pending drafts become verified after strict revalidation. A failed safety check can demote
+  a draft at any time the gate runs. Graduation also requires an independent comparison.
+  Copying a skill into the vault stays an explicit `skill-router graduate`.
 - Backends: `claude-sdk` = headless `claude --print --model sonnet` (no tools/MCP/hooks), `codex` =
   `codex exec -m gpt-6.3-astra -s read-only`. Library callers can inject `generator` to skip the LLM.
+
+### Outcome credit and independent comparisons
+
+`summarizeOutcomes` keeps the first logged observation of each run/unit pair for the optional
+routing prior. `loggedRows` includes every boolean outcome. `repeatedRows`, `mixedUnits`,
+`firstPasses` and `everPassed` distinguish repeated entries from recoveries. A later pass can
+also be a disputed result. Records without both IDs remain individual observations.
+For failure lessons, each code counts once per run/unit. The underlying log stays append-only.
+
+Observed lift is advisory. Without an independent reader, automatic performance decisions
+hold. This applies to both positive and negative historical lift. Registrations bind the complete staged tree. Graduation
+retains the candidate ID, draft ID, SKILL.md digest, bundle digest and independent receipt
+digest. The bundle digest includes ordered relative paths, file bytes, directory entries
+and member modes. Links, special files and incomplete reads invalidate eligibility.
+
+Ledger reads and subsequent evaluations recheck the staged tree. A missing bundle,
+a different tree or an older graduation without bound proof returns `state: "held"` and
+`eligible: false`, preserving the recorded history. Re-register and review the new bundle.
+Restoring exactly the reviewed bytes and member modes restores the local match. This
+local check cannot detect withdrawal by an external evaluator or ledger tampering.
+
+The optional library callback `readVerifiedTrial({ id, draftId, skillSha256, bundleSha256 })` must come
+from a trusted evaluator outside the candidate. That host verifies provenance, blinding,
+the complete frozen case set, the held-out split and the one changed skill slot before
+returning a report. Do not pass through untrusted JSON, model judgments or raw log rows.
+There is no default external reader. The report repeats those four identity fields and adds
+
+- `receiptSha256`, a digest of the independently retained result, and `heldOutProject`.
+- `cases`, each with a `project` and three arms named `baseline` (skill off), `placebo`
+  (inert replacement) and `candidate` (skill on). Each arm contains `runId`, `unitId`,
+  `attempt: 1`, boolean `passed`, `inputSha256` and `conditionsSha256`. Use lowercase hex
+  digests. Conditions cover revision, model, harness, budget, other skills and grading.
+  See the `trial` fixture in `test-evolve.mjs`.
+
+Inputs must be unique across cases and identical across arms of a case. Arms must match
+on conditions, use distinct run/unit pairs, and agree on the two control outcomes. A
+performance transition needs at least five changed outcomes (or more with `minUses`),
+all in one direction with at least one change inside and outside the held-out project.
+The five-case floor is a conservative policy choice, not a statistical guarantee.
+A negative decision also requires paired lift below `demoteBelow` (default −0.15).
+Keep a single ledger writer. The existing file store has no interprocess transaction.
+The low-level `recordCandidateState` cannot issue graduation proof. Explicit manual
+installation of an unregistered bundle uses the existing safety checks and makes no
+trial claim. A registered source path also requires current eligibility before copying.
 
 ## Test
 

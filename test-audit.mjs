@@ -11,6 +11,14 @@ import { fileURLToPath } from "node:url";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
 import os from "node:os";
 
+import { overlappingPairs } from "./overlap.mjs";
+
+// Empty, singleton, repeated and disjoint sets. Scan order matters.
+assert.deepEqual([...overlappingPairs([
+  new Set(["x", "y"]), new Set(), new Set(["z", "y"]),
+  new Set(["x", "y"]), new Set(["solo"]),
+])], [[0, 2, 1 / 3], [0, 3, 1], [2, 3, 1 / 3]]);
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtureHome = mkdtempSync(path.join(os.tmpdir(), "skill-router-audit-test-"));
 const skills = path.join(fixtureHome, ".claude/skills");

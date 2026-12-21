@@ -4,6 +4,7 @@
 // port of the concept in skill-auditor.ts (no embeddings/Convex, just stdlib).
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { overlappingPairs } from "./overlap.mjs";
 import {
   buildIndex,
   currentHome,
@@ -28,14 +29,6 @@ function shingles(...parts) {
   if (set.size === 0 && words.length) set.add(words.join(" "));
   return set;
 }
-function jaccard(a, b) {
-  const [small, big] = a.size < b.size ? [a, b] : [b, a];
-  let inter = 0;
-  for (const shingle of small) if (big.has(shingle)) inter++;
-  const union = a.size + b.size - inter;
-  return union === 0 ? 0 : inter / union;
-}
-
 async function findDanglingSymlinks(dir, exclude, seen = new Set()) {
   const results = [];
   let realDir;
@@ -136,17 +129,11 @@ if (!shadowedCount) console.log("  none");
 section("NEAR-DUPLICATES");
 const shingleSets = items.map((item) => shingles(item.name, item.description, item.bodyForScoring));
 let dupCount = 0;
-for (let i = 0; i < items.length; i++) {
-  for (let j = i + 1; j < items.length; j++) {
-    const sim = jaccard(shingleSets[i], shingleSets[j]);
-    if (sim > 0.4) {
-      report(`DUPLICATE ${(sim * 100).toFixed(0)}%: ${items[i].id} <-> ${items[j].id}`);
-      dupCount++;
-    } else if (sim > 0.2) {
-      report(`WARN ${(sim * 100).toFixed(0)}%: ${items[i].id} <-> ${items[j].id}`);
-      dupCount++;
-    }
-  }
+for (const [i, j, sim] of overlappingPairs(shingleSets)) {
+  if (sim <= 0.2) continue;
+  const label = sim > 0.4 ? "DUPLICATE" : "WARN";
+  report(`${label} ${(sim * 100).toFixed(0)}%: ${items[i].id} <-> ${items[j].id}`);
+  dupCount++;
 }
 if (!dupCount) console.log("  none");
 
