@@ -10,7 +10,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { buildIndex, getIndex } from "./lib.mjs";
 import { routeTask } from "./router.mjs";
-import { outcomesLogPath, recordOutcome, summarizeOutcomes } from "./usage.mjs";
+import { outcomesLogPath, recentFailureSignals, recordOutcome, summarizeOutcomes } from "./usage.mjs";
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "skill-router-bm25-test-"));
 function addSkill(root, name, fmExtra, body) {
@@ -177,6 +177,23 @@ try {
     near(s.bySkill.get("d").liftPerKTok, (1 / 6) / 0.25, "d.liftPerKTok floors avgTokens/1000 at 0.25");
     near(s.bySkill.get("e").liftPerKTok, (-1 / 6) / 5, "e.liftPerKTok");
     near(s.bySkill.get("synth-x").liftPerKTok, (1 / 6) / 3, "synthesized skills count as uses");
+  });
+
+  await test("run/unit repeats do not manufacture extra skill credit, and recoveries stay visible", async () => {
+    const home = path.join(tmp, "repeated-outcomes");
+    for (const [unitId, passed, id] of [["a", false, "alpha"], ["a", false, "alpha"], ["a", true, "beta"],
+      ["b", true, "beta"], ["b", false, "alpha"], ["c", true, "gamma"]]) {
+      await recordOutcome({ runId: "r1", unitId, passed, attachedIds: [id] }, home);
+    }
+    const stats = await summarizeOutcomes(home);
+    assert.deepEqual([stats.totalRuns, stats.loggedRows, stats.repeatedRows, stats.mixedUnits, stats.recoveredUnits], [3, 6, 3, 2, 1]);
+    assert.deepEqual([stats.bySkill.get("alpha").uses, stats.bySkill.get("alpha").passes], [1, 0]);
+    assert.deepEqual([stats.bySkill.get("beta").uses, stats.bySkill.get("beta").passes], [1, 1]);
+    near(stats.baselinePassRate, 3 / 5, "first observation for each unit");
+    assert.deepEqual([stats.firstPasses, stats.everPassed], [2, 3]);
+    assert.equal((await recentFailureSignals(home)).totalFailures, 2, "same failure on one unit counts once");
+    await recordOutcome({ runId: "r1", unitId: "a", passed: false, failureCode: "new-code" }, home);
+    assert.equal((await recentFailureSignals(home)).totalFailures, 3, "preserve a different failure on the same unit");
   });
 
   await test("summarizeOutcomes degrades cleanly with no log, id-less runs, or malformed fields", async () => {

@@ -1,4 +1,6 @@
 // Shared skill-vault health checks (`doctor`), `trim --dry-run`, `sync`, and `graduate`.
+import { createHash, randomUUID } from "node:crypto";
+import { compareSkill } from "./comparison.mjs";
 import { execFile } from "node:child_process";
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -223,6 +225,16 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
   if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
     return { ok: false, error: `Unsafe skill name for graduation: ${validation.name}`, validation };
   }
+  // Unregistered manual installs have no trial claim. Registered candidates must
+  // still match their evidence at copy time, even when invoked via a path alias.
+  const source = realpathSync(skillDir);
+  for (const [id, rec] of Object.entries(readCandidates(resolvedHome).candidates)) {
+    if (!rec.dir) continue;
+    const samePath = path.resolve(skillDir) === rec.dir || (existsSync(rec.dir) && realpathSync(rec.dir) === source);
+    if (samePath && !candidateStatus(id, rec).eligible) {
+      return { ok: false, error: "Candidate eligibility missing or stale. Stage and review this bundle again.", validation };
+    }
+  }
   const repo = vaultRepoDir(resolvedHome);
   const skillsRoot = path.resolve(repo, "skills");
   mkdirSync(skillsRoot, { recursive: true });
@@ -230,7 +242,7 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
   if (!dest.startsWith(skillsRoot + path.sep)) {
     return { ok: false, error: `Destination escapes skills root: ${dest}`, validation };
   }
-  cpSync(realpathSync(skillDir), dest, { recursive: true });
+  cpSync(source, dest, { recursive: true });
 
   const relSkill = path.join("skills", slug);
   if (commit && existsSync(path.join(repo, ".git"))) {
@@ -247,7 +259,7 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
 // ---- Evolved-candidate lifecycle -------------------------------------------------------------
 // State-only ledger for skills drafted by `evolveSkill`: pending -> verified -> graduated, or
 // pending/verified -> demoted. Nothing here copies into any skill root; `graduated` means "security
-// and lift verified, eligible for an explicit `skill-router graduate`", never an automatic install.
+// and independent paired outcomes verified, eligible for an explicit `skill-router graduate`", never an automatic install.
 const CANDIDATE_NEXT = {
   pending: ["verified", "demoted"],
   verified: ["graduated", "demoted"],
@@ -287,11 +299,18 @@ function writeCandidates(home, data) {
 }
 
 export function readCandidateStates(home = null) {
-  return readCandidates(home).candidates;
+  const rows = readCandidates(home).candidates;
+  return Object.fromEntries(Object.entries(rows).map(([id, rec]) => [id, candidateStatus(id, rec)]));
 }
 
 // `pending` (re)registers a candidate; every other state must follow CANDIDATE_NEXT from the stored state.
-export async function recordCandidateState(id, state, { home = null, dir = null, meta = null, reason = null } = {}) {
+export async function recordCandidateState(id, state, options = {}) {
+  return transition(id, state, options);
+}
+
+// Only the evaluator can attach a graduation receipt. A manual ledger edit cannot
+// assert that a comparison took place by passing in a reason, meta or options.
+function transition(id, state, { home = null, dir = null, meta = null, reason = null }, graduation = null) {
   if (!CANDIDATE_ID_RE.test(String(id))) throw new Error(`invalid candidate id: ${JSON.stringify(id)}`);
   if (state !== "pending" && !CANDIDATE_NEXT[state]) throw new Error(`invalid candidate state: ${JSON.stringify(state)}`);
   const data = readCandidates(home);
@@ -300,51 +319,125 @@ export async function recordCandidateState(id, state, { home = null, dir = null,
     if (!prev) throw new Error(`unknown candidate: ${id}`);
     if (!CANDIDATE_NEXT[prev.state].includes(state)) throw new Error(`illegal candidate transition ${prev.state} -> ${state} for ${id}`);
   }
+  if (state === "graduated" && !graduation) throw new Error("graduation requires a verified trial");
   const now = new Date().toISOString();
   const history = [...(state === "pending" ? [] : prev.history), { state, ts: now, ...(reason ? { reason } : {}) }];
   const rec = state === "pending"
-    ? { id, state, dir: dir ? path.resolve(dir) : null, meta: meta || {}, createdAt: now, updatedAt: now, history }
+    ? { id, state, draftId: randomUUID(), dir: dir ? path.resolve(dir) : null, meta: meta || {}, createdAt: now, updatedAt: now, history,
+        registeredBundleSha256: bundleIdentity(dir)?.bundleSha256 ?? null }
     : { ...prev, state, updatedAt: now, history };
+  if (graduation) {
+    rec.graduation = graduation;
+    if (!candidateStatus(id, rec).eligible) throw new Error("candidate changed before graduation");
+  }
   data.candidates[id] = rec;
   writeCandidates(home, data);
   return rec;
 }
 
-// Advances one candidate using outcomes.jsonl lift (usage.mjs) and a fresh strict validation of its staged bundle.
-//   demote:    uses >= minUses && lift < demoteBelow           (from pending or verified)
-//   verify:    pending + staged bundle re-passes the strict gate
-//   graduate:  verified + uses >= minUses && lift > 0 (+ the same fresh gate)
-// A bundle that fails the gate is demoted; a bundle that has vanished stays put (cannot verify, cannot trust).
-export async function evaluateCandidateLifecycle(id, { home = null, minUses = 2, demoteBelow = -0.15, allowMissingScanner = false } = {}) {
+// Bind every relative path, file content, directory and permission mode in
+// deterministic order. Links, special files and incomplete reads fail closed.
+function bundleIdentity(dir) {
+  if (!dir) return null;
+  const entries = [];
+  let skillSha256;
+  function walk(parent, prefix) {
+    for (const name of readdirSync(parent).sort()) {
+      const abs = path.join(parent, name);
+      const rel = prefix + name;
+      const st = lstatSync(abs);
+      if (st.isDirectory()) {
+        entries.push([rel, st.mode, null]);
+        walk(abs, rel + "/");
+      } else if (st.isFile()) {
+        const hash = createHash("sha256").update(readFileSync(abs)).digest("hex");
+        entries.push([rel, st.mode, hash]);
+        if (rel === "SKILL.md") skillSha256 = hash;
+      } else {
+        throw new Error("unsupported bundle member");
+      }
+    }
+  }
+  try {
+    if (!lstatSync(dir).isDirectory() || !lstatSync(path.join(dir, "SKILL.md")).isFile()) return null;
+    walk(dir, "");
+    if (!skillSha256) return null;
+    return { skillSha256, bundleSha256: createHash("sha256").update(JSON.stringify(entries)).digest("hex") };
+  } catch {
+    return null;
+  }
+}
+
+// Preserve terminal history on disk. Derive eligibility from the current bundle
+// on every read. Restaging creates a new registration, even for identical bytes.
+function candidateStatus(id, rec) {
+  if (rec.state !== "graduated") return { ...rec, eligible: false };
+  const proof = rec.graduation;
+  const current = bundleIdentity(rec.dir);
+  if (current && rec.id === id && rec.draftId && proof?.id === id && proof.draftId === rec.draftId &&
+      proof.skillSha256 === current.skillSha256 && proof.bundleSha256 === current.bundleSha256 &&
+      rec.registeredBundleSha256 === current.bundleSha256 && typeof proof.receiptSha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(proof.receiptSha256)) {
+    return { ...rec, eligible: true };
+  }
+  return { ...rec, state: "held", recordedState: rec.state, eligible: false, reason: "missing or stale graduation evidence" };
+}
+
+// Observed lift remains available to callers. Only a verified trial can supply
+// performance evidence. A failed strict validation independently blocks a draft.
+export async function evaluateCandidateLifecycle(id, {
+  home = null, minUses = 5, demoteBelow = -0.15, allowMissingScanner = false, readVerifiedTrial = null,
+} = {}) {
   const rec = readCandidates(home).candidates[id];
   if (!rec) return { ok: false, id, error: `unknown candidate: ${id}` };
-  // Only runs after this draft was registered count: re-evolving a slug must not inherit the old version's record.
   const { bySkill } = await summarizeOutcomes(home, { since: rec.createdAt });
   const stat = bySkill.get(id) || { uses: 0, lift: 0 };
-  const out = { ok: true, id, previous: rec.state, state: rec.state, transitioned: false, uses: stat.uses, lift: stat.lift, reason: null, validation: null };
-  const move = async (to, reason) => {
-    await recordCandidateState(id, to, { home, reason });
-    out.state = to;
-    out.transitioned = true;
-    out.reason = reason;
-  };
-
-  if (CANDIDATE_NEXT[rec.state].length === 0) return { ...out, reason: `${rec.state} is terminal` };
-  const enough = stat.uses >= minUses;
-  if (enough && stat.lift < demoteBelow) {
-    await move("demoted", `lift ${stat.lift.toFixed(3)} < ${demoteBelow} over ${stat.uses} uses`);
-    return out;
+  const out = { ok: true, id, previous: rec.state, state: rec.state, eligible: false, transitioned: false, uses: stat.uses, lift: stat.lift, reason: null, validation: null };
+  if (!CANDIDATE_NEXT[rec.state].length) {
+    const latest = readCandidates(home).candidates[id];
+    if (!latest || latest.state !== rec.state || latest.draftId !== rec.draftId) {
+      return { ...out, state: "held", reason: "candidate changed during eligibility check" };
+    }
+    const view = candidateStatus(id, latest);
+    return { ...out, state: view.state, eligible: view.eligible, reason: view.reason ?? `${rec.state} is terminal` };
   }
-  const wantsGraduation = rec.state === "verified" && enough && stat.lift > 0;
-  if (rec.state === "verified" && !wantsGraduation) return { ...out, reason: "awaiting lift evidence" };
-
   if (!rec.dir || !existsSync(rec.dir)) return { ...out, reason: "candidate bundle missing; cannot verify" };
-  out.validation = await validateSkillDir(rec.dir, { runSecurity: true, strictSecurity: true, qualityFloor: 25, allowMissingScanner });
-  if (!out.validation.ok) {
-    await move("demoted", `revalidation failed: ${out.validation.errors.join("; ")}`);
+
+  const identity = bundleIdentity(rec.dir);
+  const draft = rec.draftId && identity && rec.registeredBundleSha256 === identity.bundleSha256
+    ? { id, draftId: rec.draftId, ...identity } : null;
+  out.comparison = await compareSkill(draft, readVerifiedTrial, minUses, demoteBelow);
+  const { action, reason } = out.comparison;
+  const unchanged = () => {
+    const latest = readCandidates(home).candidates[id];
+    return latest?.draftId === rec.draftId && latest?.state === out.state && latest?.dir === rec.dir &&
+      latest?.createdAt === rec.createdAt && latest?.registeredBundleSha256 === rec.registeredBundleSha256 &&
+      bundleIdentity(rec.dir)?.bundleSha256 === identity?.bundleSha256;
+  };
+  const stale = () => ({ ...out, reason: "draft changed during review", comparison: { action: "hold" } });
+  if (!unchanged()) return stale();
+  const move = (to, why) => {
+    const proof = to === "graduated" ? { ...draft, receiptSha256: out.comparison.receiptSha256 } : null;
+    transition(id, to, { home, reason: why }, proof);
+    Object.assign(out, { state: to, eligible: to === "graduated", transitioned: true, reason: why });
+  };
+  if (action === "demote") {
+    move("demoted", reason);
     return out;
   }
-  if (rec.state === "pending") await move("verified", "passed strict validation");
-  if (enough && stat.lift > 0) await move("graduated", `lift ${stat.lift.toFixed(3)} > 0 over ${stat.uses} uses`);
+  if (draft && rec.state === "verified" && action === "hold") return { ...out, reason };
+
+  out.validation = await validateSkillDir(rec.dir, { runSecurity: true, strictSecurity: true, qualityFloor: 25, allowMissingScanner });
+  if (!unchanged()) return stale();
+  if (!out.validation.ok) {
+    move("demoted", `revalidation failed: ${out.validation.errors.join("; ")}`);
+    return out;
+  }
+  if (!draft) return { ...out, reason: "bundle missing registration or changed since staging" };
+  if (rec.state === "pending") move("verified", "passed strict validation");
+  if (action === "graduate") {
+    if (!unchanged()) return stale();
+    move("graduated", reason);
+  }
   return out;
 }

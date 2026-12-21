@@ -1,4 +1,4 @@
-// Append-only JSONL usage telemetry for Tier-0 trim (`trim --dry-run`) and graduation.
+// Append-only JSONL usage telemetry for Tier-0 trim and advisory routing.
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -90,10 +90,24 @@ function validTimestamp(ts) {
   return Number.isFinite(Date.parse(ts)) && new Date(day).toISOString().startsWith(day);
 }
 
+const unitKey = (row) => (
+  typeof row.runId === "string" && row.runId.trim() && typeof row.unitId === "string" && row.unitId.trim()
+    ? JSON.stringify([row.runId, row.unitId]) : null
+);
+
 // Only validated identifiers from the last `limit` failed runs may enter a generation prompt.
 export async function recentFailureSignals(home = null, { limit = 50, top = 5 } = {}) {
+  const seen = new Set();
   const failed = (await readOutcomeRows(home))
     .filter((r) => r.passed === false && validTimestamp(r.ts) && (r.failureCode == null || signalId(r.failureCode)))
+    .filter((r) => {
+      const key = unitKey(r);
+      if (!key) return true;
+      const failure = JSON.stringify([key, r.failureCode ?? "unspecified"]);
+      if (seen.has(failure)) return false;
+      seen.add(failure);
+      return true;
+    })
     .slice(-limit);
   const byCode = new Map();
   for (const row of failed) {
@@ -116,15 +130,33 @@ export async function recentFailureSignals(home = null, { limit = 50, top = 5 } 
 // re-evolved skill is judged only on runs made after the new draft existed. Rows without a parsable `ts` are excluded then.
 export async function summarizeOutcomes(home = null, { since = null } = {}) {
   let totalRuns = 0;
-  let totalPasses = 0;
+  let totalPasses = 0, loggedRows = 0, mixedUnits = 0, recoveredUnits = 0;
+  const first = new Map();
   const acc = new Map();
   const cutoff = since == null ? null : Date.parse(since);
   for (const row of await readOutcomeRows(home)) {
     if (cutoff != null && !(Date.parse(row.ts) >= cutoff)) continue;
+    // Bellwether appends attempts. A retry or a replay is not a second independent task.
+    // Keep the first observation for ranking. Later observations still expose recoveries.
+    if (typeof row.passed !== "boolean") continue;
+    loggedRows++;
+    const passed = row.passed;
+    const key = unitKey(row);
+    if (key) {
+      const previous = first.get(key);
+      if (previous) {
+        if (!previous.mixed && previous.passed !== passed) {
+          previous.mixed = true;
+          mixedUnits++;
+          if (passed) recoveredUnits++;
+        }
+        continue;
+      }
+      first.set(key, { passed, mixed: false });
+    }
     totalRuns++;
-    const passed = row.passed === true;
     if (passed) totalPasses++;
-    // Every skill that took part in the run (attached or synthesized) gets credit/blame, once per run.
+    // Attachment is an association only. It must never determine the candidate lifecycle.
     const ids = new Set([
       ...(Array.isArray(row.attachedIds) ? row.attachedIds : []),
       ...(Array.isArray(row.synthesizedIds) ? row.synthesizedIds : []),
@@ -150,5 +182,8 @@ export async function summarizeOutcomes(home = null, { since = null } = {}) {
     const liftPerKTok = lift / Math.max(avgTokens / 1000, 0.25);
     bySkill.set(id, { ...stats, avgTokens, passRate, lift, liftPerKTok });
   }
-  return { totalRuns, baselinePassRate, bySkill };
+  return {
+    totalRuns, baselinePassRate, bySkill, loggedRows, repeatedRows: loggedRows - totalRuns,
+    mixedUnits, recoveredUnits, firstPasses: totalPasses, everPassed: totalPasses + recoveredUnits,
+  };
 }
