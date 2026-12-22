@@ -3,7 +3,8 @@
 // No live LLM: candidates come from an injected `generator` or from fake `claude`/`codex` executables.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -547,6 +548,105 @@ test("lifecycle: retained graduation follows the entire reviewed tree and holds 
   await expectHold();
   rmSync(cand.dir, { recursive: true, force: true });
   await expectHold();
+});
+
+test("graduate: a demoted candidate stays ineligible from a copied folder", async () => {
+  const fx = fixture();
+  const id = "copied-check";
+  const cand = await evolve(fx, { slug: id, generator: fromSlug(id) });
+  await recordCandidateState(id, "demoted", { home: fx.home });
+  const copy = path.join(fx.base, "elsewhere", id);
+  cpSync(cand.dir, copy, { recursive: true });
+  const attempt = async () => {
+    const res = await graduateSkill(copy, { home: fx.home, strictSecurity: false, commit: false });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /eligibility/);
+    assert.equal(existsSync(path.join(fx.home, "repos", "skill-vault")), false);
+  };
+  await attempt(); // same content and name
+  writeFileSync(path.join(copy, "SKILL.md"), skillMd(id, { body: "Edited after copying." }));
+  await attempt(); // same name only
+});
+
+test("graduate: the vault copy matches the source and removed files are committed as deletions", async () => {
+  const fx = fixture();
+  const source = path.join(fx.base, "manual-skill");
+  const extra = path.join(source, "references", "old.md");
+  mkdirSync(path.dirname(extra), { recursive: true });
+  writeFileSync(path.join(source, "SKILL.md"), skillMd("manual-skill"));
+  writeFileSync(extra, "Version one reference");
+  const repo = path.join(fx.home, "repos", "skill-vault");
+  mkdirSync(repo, { recursive: true });
+  const git = (...args) => {
+    const res = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8", env: { ...process.env, PATH: origEnv.PATH } });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout;
+  };
+  git("init", "-q");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  git("config", "commit.gpgsign", "false");
+  const graduate = async () => {
+    const path_ = process.env.PATH;
+    process.env.PATH = origEnv.PATH; // git must be reachable
+    try {
+      return await graduateSkill(source, { home: fx.home, strictSecurity: false });
+    } finally {
+      process.env.PATH = path_;
+    }
+  };
+  const first = await graduate();
+  assert.equal(first.ok, true, first.error);
+  rmSync(path.dirname(extra), { recursive: true });
+  const second = await graduate();
+  assert.equal(second.ok, true, second.error);
+  assert.deepEqual(readdirSync(second.dest), ["SKILL.md"]);
+  assert.match(git("show", "--name-status", "--format=", "HEAD"), /^D\tskills\/manual-skill\/references\/old\.md$/m);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.deepEqual(readdirSync(path.dirname(repo)), ["skill-vault"]);
+});
+
+test("graduate: a failed swap keeps the previous vault copy and leaves no temporary folder", async (t) => {
+  const fx = fixture();
+  const source = path.join(fx.base, "swap-skill");
+  mkdirSync(source, { recursive: true });
+  writeFileSync(path.join(source, "SKILL.md"), skillMd("swap-skill"));
+  const opts = { home: fx.home, strictSecurity: false, commit: false };
+  const first = await graduateSkill(source, opts);
+  assert.equal(first.ok, true, first.error);
+  const before = readFileSync(path.join(first.dest, "SKILL.md"));
+  writeFileSync(path.join(source, "SKILL.md"), skillMd("swap-skill", { body: "Version two." }));
+  const rename = fs.renameSync;
+  let restorable = true;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === first.dest && from.endsWith(`${path.sep}new`)) throw new Error("swap failed");
+    if (to === first.dest && !restorable) throw new Error("restore failed");
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  await assert.rejects(graduateSkill(source, opts), /swap failed/);
+  assert.deepEqual(readFileSync(path.join(first.dest, "SKILL.md")), before);
+  assert.deepEqual(readdirSync(path.join(fx.home, "repos")), ["skill-vault"]);
+  // When the old copy cannot be put back either, it must survive in the staging folder.
+  restorable = false;
+  await assert.rejects(graduateSkill(source, opts), /restore failed/);
+  const [kept] = readdirSync(path.join(fx.home, "repos")).filter((name) => name.startsWith(".graduate-"));
+  assert.deepEqual(readFileSync(path.join(fx.home, "repos", kept, "old", "SKILL.md")), before);
+});
+
+test("graduate: folder permissions do not block a copy", async () => {
+  const fx = fixture();
+  const source = path.join(fx.base, "mode-skill");
+  mkdirSync(path.join(source, "references"), { recursive: true });
+  writeFileSync(path.join(source, "SKILL.md"), skillMd("mode-skill"));
+  writeFileSync(path.join(source, "references", "note.md"), "Reference");
+  chmodSync(path.join(source, "references"), 0o700);
+  const res = await graduateSkill(source, { home: fx.home, strictSecurity: false, commit: false });
+  assert.equal(res.ok, true, res.error);
 });
 
 test("lifecycle: manual state writes cannot mint proof, legacy and incomplete graduation records hold", async () => {
