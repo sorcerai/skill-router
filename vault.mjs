@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { compareSkill } from "./comparison.mjs";
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -225,15 +225,20 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
   if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
     return { ok: false, error: `Unsafe skill name for graduation: ${validation.name}`, validation };
   }
-  // Unregistered manual installs have no trial claim. Registered candidates must
-  // still match their evidence at copy time, even when invoked via a path alias.
+  // Unregistered manual installs have no trial claim. Registered candidates are
+  // recognised by path, content or name, and must still match their evidence at copy time.
   const source = realpathSync(skillDir);
-  for (const [id, rec] of Object.entries(readCandidates(resolvedHome).candidates)) {
-    if (!rec.dir) continue;
-    const samePath = path.resolve(skillDir) === rec.dir || (existsSync(rec.dir) && realpathSync(rec.dir) === source);
-    if (samePath && !candidateStatus(id, rec).eligible) {
-      return { ok: false, error: "Candidate eligibility missing or stale. Stage and review this bundle again.", validation };
-    }
+  const identity = bundleIdentity(source);
+  const sourceSha256 = identity?.bundleSha256;
+  if (!sourceSha256) {
+    return { ok: false, error: `Unable to read skill bundle: ${skillDir}`, validation };
+  }
+  const matches = Object.entries(readCandidates(resolvedHome).candidates).filter(([id, rec]) =>
+    id === validation.name || id === slug || rec.registeredBundleSha256 === sourceSha256 ||
+    (rec.dir && (path.resolve(skillDir) === rec.dir || (existsSync(rec.dir) && realpathSync(rec.dir) === source))));
+  const proven = matches.some(([id, rec]) => rec.registeredBundleSha256 === sourceSha256 && candidateStatus(id, rec).eligible);
+  if (matches.length && !proven) {
+    return { ok: false, error: "Candidate eligibility missing or stale. Stage and review this bundle again.", validation };
   }
   const repo = vaultRepoDir(resolvedHome);
   const skillsRoot = path.resolve(repo, "skills");
@@ -242,11 +247,36 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
   if (!dest.startsWith(skillsRoot + path.sep)) {
     return { ok: false, error: `Destination escapes skills root: ${dest}`, validation };
   }
-  cpSync(source, dest, { recursive: true });
+  // Staged beside the repo so a leftover never dirties the vault worktree.
+  const staging = mkdtempSync(path.join(path.dirname(realpathSync(repo)), ".graduate-"));
+  let keepStaging = false;
+  try {
+    const copy = path.join(staging, "new");
+    const previous = path.join(staging, "old");
+    cpSync(source, copy, { recursive: true });
+    // Contents only: Node 22's cpSync does not keep folder modes.
+    if (bundleIdentity(copy)?.contentSha256 !== identity.contentSha256) {
+      return { ok: false, error: "Skill bundle changed while copying. Try again.", validation };
+    }
+    const replacing = existsSync(dest);
+    if (replacing) renameSync(dest, previous);
+    try {
+      renameSync(copy, dest);
+    } catch (err) {
+      if (replacing) {
+        keepStaging = true; // if this rename fails too, staging holds the only copy on disk
+        renameSync(previous, dest);
+        keepStaging = false;
+      }
+      throw err;
+    }
+  } finally {
+    if (!keepStaging) rmSync(staging, { recursive: true, force: true });
+  }
 
   const relSkill = path.join("skills", slug);
   if (commit && existsSync(path.join(repo, ".git"))) {
-    await execFileAsync("git", ["-C", repo, "add", relSkill], { timeout: 10_000 });
+    await execFileAsync("git", ["-C", repo, "add", "-A", "--", relSkill], { timeout: 10_000 });
     const { stdout: diffOut } = await execFileAsync("git", ["-C", repo, "status", "--porcelain", "--", relSkill], { timeout: 10_000 });
     if (diffOut.trim()) {
       await execFileAsync("git", ["-C", repo, "commit", "--only", "-m", `feat(vault): graduate ${slug}`, "--", relSkill], { timeout: 10_000 });
@@ -362,7 +392,8 @@ function bundleIdentity(dir) {
     if (!lstatSync(dir).isDirectory() || !lstatSync(path.join(dir, "SKILL.md")).isFile()) return null;
     walk(dir, "");
     if (!skillSha256) return null;
-    return { skillSha256, bundleSha256: createHash("sha256").update(JSON.stringify(entries)).digest("hex") };
+    const sha256 = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    return { skillSha256, bundleSha256: sha256(entries), contentSha256: sha256(entries.map(([rel, , hash]) => [rel, hash])) };
   } catch {
     return null;
   }
