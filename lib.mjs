@@ -137,7 +137,8 @@ export function parseFrontmatter(raw) {
   if (!raw.startsWith("---")) return out;
   const end = raw.indexOf("\n---", 3);
   if (end === -1) return out;
-  const lines = raw.slice(3, end).split("\n");
+  // Include the last line break so a CRLF before the closing fence stays paired.
+  const lines = raw.slice(3, end + 1).split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
     if (!m) continue;

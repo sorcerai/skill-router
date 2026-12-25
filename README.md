@@ -129,10 +129,20 @@ performance transition needs at least five changed outcomes (or more with `minUs
 all in one direction with at least one change inside and outside the held-out project.
 The five-case floor is a conservative policy choice, not a statistical guarantee.
 A negative decision also requires paired lift below `demoteBelow` (default −0.15).
-Keep a single ledger writer. The existing file store has no interprocess transaction.
+Candidate updates serialize across processes. A review holds if the draft or state
+changed meanwhile. If a writer is interrupted, confirm no writer is running before
+removing an abandoned empty `candidates.json.lock` directory next to the ledger.
 The low-level `recordCandidateState` cannot issue graduation proof. Explicit manual
 installation of an unregistered bundle uses the existing safety checks and makes no
 trial claim. A registered source path also requires current eligibility before copying.
+
+Use a dedicated empty directory for `pack --out`, or reuse the same pack path.
+Repacking refuses unexpected files or directories, including inside generated
+skills and the Claude plugin. Keep personal files outside the pack.
+A missing, rejected or count-limited pin produces `gap: true` and appears in
+`missingPins`. If interrupted during replacement, the previous pack may be in
+`.<output-name>-backup-*/old` beside the output; restore it if the output is absent.
+`graduate --push` also pushes when the skill is unchanged or `--no-commit` is set.
 
 ## Test
 

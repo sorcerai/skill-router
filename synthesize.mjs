@@ -3,14 +3,15 @@
 // ephemeral pack's `synthesized/` directory (or an evolve `outDir`) and gated by validateSkillDir +
 // SkillSpector before attachment; no path here ever writes into an active skill root.
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { currentHome, estimateTokens, slugify } from "./lib.mjs";
+import { currentHome, estimateTokens, parseFrontmatter, slugify } from "./lib.mjs";
+import { directoryIdentity, privateDirectory, publishDirectory } from "./staging.mjs";
 import { recentFailureSignals } from "./usage.mjs";
 import { validateSkillDir } from "./validate.mjs";
-import { recordCandidateState } from "./vault.mjs";
+import { publishCandidate } from "./vault.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -57,9 +58,10 @@ export async function searchRemoteSkills(query, { limit = 5, owner = null } = {}
 
 export async function fetchAndGateRemoteSkill(repo, skillName, stagingRoot, _options = {}) {
   const slug = slugify(skillName) || "remote-skill";
-  const stageDir = path.join(stagingRoot, slug);
-  rmSync(stageDir, { recursive: true, force: true });
-  mkdirSync(stageDir, { recursive: true });
+  mkdirSync(stagingRoot, { recursive: true });
+  const stage = privateDirectory(path.join(stagingRoot, ".remote-"));
+  const stageDir = path.join(stage.dir, slug);
+  let accepted = false;
   try {
     const { stdout } = await execFileAsync("gh", ["skill", "preview", repo, skillName], {
       env: augmentedEnv(),
@@ -69,20 +71,22 @@ export async function fetchAndGateRemoteSkill(repo, skillName, stagingRoot, _opt
     // `gh skill preview` prints a file tree header above `---` frontmatter; extract cleanly from frontmatter start.
     const fmIdx = stdout.indexOf("---\n");
     const content = fmIdx >= 0 ? stdout.slice(fmIdx) : stdout;
-    writeFileSync(path.join(stageDir, "SKILL.md"), content, "utf8");
+    stage.check();
+    mkdirSync(stageDir);
+    writeFileSync(path.join(stageDir, "SKILL.md"), content, { flag: "wx" });
     const validation = await validateSkillDir(stageDir, {
       runSecurity: true,
       strictSecurity: true,
       qualityFloor: 25,
     });
-    if (!validation.ok) {
-      rmSync(stageDir, { recursive: true, force: true });
-      return { ok: false, error: validation.errors.join("; "), validation };
-    }
+    if (!validation.ok) return { ok: false, error: validation.errors.join("; "), validation };
+    stage.check();
+    accepted = true;
     return { ok: true, dir: stageDir, slug, validation };
   } catch (err) {
-    rmSync(stageDir, { recursive: true, force: true });
     return { ok: false, error: err.message };
+  } finally {
+    if (!accepted) stage.cleanup();
   }
 }
 
@@ -131,13 +135,13 @@ const BACKENDS = {
     label: "codex:gpt-6.3-astra",
     // Read-only sandbox + the final message written to a file, so banner/log noise never reaches the parser.
     run: async (prompt, o) => {
-      const tmp = mkdtempSync(path.join(os.tmpdir(), "skill-router-codex-"));
-      const last = path.join(tmp, "last-message.txt");
+      const tmp = privateDirectory(path.join(os.tmpdir(), "skill-router-codex-"));
+      const last = path.join(tmp.dir, "last-message.txt");
       try {
         const stdout = await runCli("codex", ["exec", "-m", "gpt-6.3-astra", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", last, prompt], o);
         return existsSync(last) ? readFileSync(last, "utf8") : stdout;
       } finally {
-        rmSync(tmp, { recursive: true, force: true });
+        tmp.cleanup();
       }
     },
   },
@@ -145,14 +149,14 @@ const BACKENDS = {
   "claude-sdk": {
     label: "claude-sdk:sonnet",
     run: async (prompt, o) => {
-      const cwd = mkdtempSync(path.join(os.tmpdir(), "skill-router-claude-"));
+      const tmp = privateDirectory(path.join(os.tmpdir(), "skill-router-claude-"));
       try {
         return await runCli("claude", [
           "--print", "--bare", "--model", "sonnet", "--no-session-persistence", "--disable-slash-commands",
           "--strict-mcp-config", "--setting-sources", "local", "--tools", "",
-        ], { ...o, cwd, input: prompt });
+        ], { ...o, cwd: tmp.dir, input: prompt });
       } finally {
-        rmSync(cwd, { recursive: true, force: true });
+        tmp.cleanup();
       }
     },
   },
@@ -297,37 +301,46 @@ function createStage(outDir, folder, slug, home, cwd) {
   mkdirSync(out, { recursive: true });
   const base = realpathSync(out);
   check(base);
-  const root = mkdtempSync(path.join(base, `.${folder}-`));
-  const dir = path.join(root, slug);
-  const cleanup = () => {
-    // Never follow a replacement of the staging root or its ancestors during cleanup.
-    if (existsSync(root) && realpathSync(root) === root) rmSync(root, { recursive: true, force: true });
-  };
+  const expected = directoryIdentity(path.join(parent, slug));
+  const stage = privateDirectory(path.join(base, `.${folder}-`));
+  const dir = path.join(stage.dir, slug);
   try {
     mkdirSync(dir);
   } catch (err) {
-    cleanup();
+    stage.cleanup();
     throw err;
+  }
+  const draft = directoryIdentity(dir);
+  function checkDraft() {
+    stage.check();
+    if (directoryIdentity(dir) !== draft) throw new Error("refusing changed draft directory");
   }
   return {
     dir,
-    cleanup,
+    cleanup: stage.cleanup,
     write(content) {
-      if (realpathSync(dir) !== dir) throw new Error("refusing changed draft directory");
+      checkDraft();
       writeFileSync(path.join(dir, "SKILL.md"), content, { encoding: "utf8", flag: "wx" });
     },
-    promote() {
+    promote(register) {
       check(out);
       check(parent);
-      if (realpathSync(dir) !== dir) throw new Error("refusing changed draft directory");
+      checkDraft();
       mkdirSync(parent, { recursive: true });
       const realParent = realpathSync(parent);
       check(realParent);
       if (realParent !== path.join(base, folder)) throw new Error("refusing changed staging directory");
       const finalDir = path.join(realParent, slug);
-      rmSync(finalDir, { recursive: true, force: true });
-      renameSync(dir, finalDir);
-      return path.join(parent, slug);
+      // A generated draft only contains its matching entry, never user folders.
+      const entry = path.join(finalDir, "SKILL.md");
+      if (expected && (directoryIdentity(finalDir) !== expected || readdirSync(finalDir).length !== 1 ||
+          !lstatSync(entry, { throwIfNoEntry: false })?.isFile() ||
+          slugify(parseFrontmatter(readFileSync(entry, "utf8")).name) !== slug)) {
+        throw new Error(`Refusing to replace unrelated draft directory: ${finalDir}`);
+      }
+      const result = path.join(parent, slug);
+      publishDirectory(dir, finalDir, expected, path.join(base, `.${folder}-backup-`), register && (() => register(result)));
+      return result;
     },
   };
 }
@@ -391,8 +404,6 @@ export async function evolveSkill({
     if (tokens > maxTokens) reasons.push(`token cap exceeded: ${tokens} > ${maxTokens}`);
     if (reasons.length) return reject(reasons.join("; "), { tokens, validation });
 
-    const finalDir = stage.promote();
-
     const candidateMeta = {
       slug: derivedSlug,
       backend: gen.backend,
@@ -404,10 +415,10 @@ export async function evolveSkill({
       qualityScore: validation.qualityScore,
       createdAt: new Date().toISOString(),
     };
+    let finalDir;
     try {
-      await recordCandidateState(derivedSlug, "pending", { home: homeResolved, dir: finalDir, meta: candidateMeta });
+      finalDir = await publishCandidate(derivedSlug, homeResolved, candidateMeta, stage);
     } catch (err) {
-      rmSync(finalDir, { recursive: true, force: true }); // an untracked candidate must not linger
       return reject(`candidate ledger write failed: ${err.message}`, { tokens, validation });
     }
     return { ok: true, dir: finalDir, slug: derivedSlug, tokens, validation: { ...validation, dir: finalDir }, candidateMeta, rejectedReason: null };

@@ -8,9 +8,26 @@ import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, sy
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { buildIndex, getIndex } from "./lib.mjs";
+import { buildIndex, getIndex, parseFrontmatter } from "./lib.mjs";
 import { routeTask } from "./router.mjs";
 import { outcomesLogPath, recentFailureSignals, recordOutcome, summarizeOutcomes } from "./usage.mjs";
+
+test("CRLF headers retain quoted scalars, folded descriptions and lists", () => {
+  const raw = ["---", "name: 'sqlite-tools'", "version: 1.2", "description: >-",
+    "  Use when", "  migrating databases.", "roles: [code]", "author: Ada", "---", "Body"].join("\r\n");
+  assert.deepEqual(parseFrontmatter(raw), {
+    name: "sqlite-tools", version: "1.2", description: "Use when migrating databases.", roles: ["code"], author: "Ada",
+  });
+});
+
+test("pins beyond the route count limit are missing even when indexed", () => {
+  const items = ["first", "second"].map((id) => ({ id, name: id }));
+  const result = routeTask("first", items, { explicitSkills: ["First", "SECOND", "unknown"], maxSkills: 1 });
+  assert.deepEqual(result.selected.map((item) => item.id), ["first"]);
+  assert.deepEqual(result.missingPins, ["second", "unknown"]);
+  assert.equal(result.gap, true);
+  assert.equal(result.decision, "gap");
+});
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "skill-router-bm25-test-"));
 function addSkill(root, name, fmExtra, body) {

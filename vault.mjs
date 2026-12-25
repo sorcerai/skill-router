@@ -2,11 +2,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { compareSkill } from "./comparison.mjs";
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { buildIndex, currentHome, getIndex, slugify } from "./lib.mjs";
+import { buildIndex, currentHome, getIndex, parseFrontmatter, slugify } from "./lib.mjs";
+import { directoryIdentity, privateDirectory, publishDirectory } from "./staging.mjs";
 import { summarizeOutcomes, summarizeUsage } from "./usage.mjs";
 import { validateSkillDir } from "./validate.mjs";
 
@@ -247,41 +248,38 @@ export async function graduateSkill(skillDir, { home = null, commit = true, push
   if (!dest.startsWith(skillsRoot + path.sep)) {
     return { ok: false, error: `Destination escapes skills root: ${dest}`, validation };
   }
+  const entry = path.join(dest, "SKILL.md");
+  if (!lstatSync(skillsRoot).isDirectory() || (lstatSync(dest, { throwIfNoEntry: false }) &&
+      (!lstatSync(dest).isDirectory() || !lstatSync(entry, { throwIfNoEntry: false })?.isFile() ||
+       slugify(parseFrontmatter(readFileSync(entry, "utf8")).name) !== slug))) {
+    return { ok: false, error: `Refusing to replace unrelated vault directory: ${dest}`, validation };
+  }
+  const expected = directoryIdentity(dest);
   // Staged beside the repo so a leftover never dirties the vault worktree.
-  const staging = mkdtempSync(path.join(path.dirname(realpathSync(repo)), ".graduate-"));
-  let keepStaging = false;
+  const prefix = path.join(path.dirname(realpathSync(repo)), ".graduate-");
+  const staging = privateDirectory(prefix);
   try {
-    const copy = path.join(staging, "new");
-    const previous = path.join(staging, "old");
+    const copy = path.join(staging.dir, "new");
     cpSync(source, copy, { recursive: true });
     // Contents only: Node 22's cpSync does not keep folder modes.
     if (bundleIdentity(copy)?.contentSha256 !== identity.contentSha256) {
       return { ok: false, error: "Skill bundle changed while copying. Try again.", validation };
     }
-    const replacing = existsSync(dest);
-    if (replacing) renameSync(dest, previous);
-    try {
-      renameSync(copy, dest);
-    } catch (err) {
-      if (replacing) {
-        keepStaging = true; // if this rename fails too, staging holds the only copy on disk
-        renameSync(previous, dest);
-        keepStaging = false;
-      }
-      throw err;
-    }
+    publishDirectory(copy, dest, expected, prefix);
   } finally {
-    if (!keepStaging) rmSync(staging, { recursive: true, force: true });
+    staging.cleanup();
   }
 
   const relSkill = path.join("skills", slug);
-  if (commit && existsSync(path.join(repo, ".git"))) {
-    await execFileAsync("git", ["-C", repo, "add", "-A", "--", relSkill], { timeout: 10_000 });
-    const { stdout: diffOut } = await execFileAsync("git", ["-C", repo, "status", "--porcelain", "--", relSkill], { timeout: 10_000 });
-    if (diffOut.trim()) {
-      await execFileAsync("git", ["-C", repo, "commit", "--only", "-m", `feat(vault): graduate ${slug}`, "--", relSkill], { timeout: 10_000 });
-      if (push) await execFileAsync("git", ["-C", repo, "push"], { timeout: 30_000 });
+  if (existsSync(path.join(repo, ".git"))) {
+    if (commit) {
+      await execFileAsync("git", ["-C", repo, "add", "-A", "--", relSkill], { timeout: 10_000 });
+      const { stdout: diffOut } = await execFileAsync("git", ["-C", repo, "status", "--porcelain", "--", relSkill], { timeout: 10_000 });
+      if (diffOut.trim()) {
+        await execFileAsync("git", ["-C", repo, "commit", "--only", "-m", `feat(vault): graduate ${slug}`, "--", relSkill], { timeout: 10_000 });
+      }
     }
+    if (push) await execFileAsync("git", ["-C", repo, "push"], { timeout: 30_000 });
   }
   return { ok: true, name: slug, dest, validation };
 }
@@ -312,20 +310,45 @@ function readCandidates(home) {
   } catch (err) {
     throw new Error(`candidate ledger ${file} is unreadable: ${err.message}`);
   }
-  if (!data || typeof data.candidates !== "object" || Array.isArray(data.candidates)) {
+  if (!data?.candidates || typeof data.candidates !== "object" || Array.isArray(data.candidates)) {
     throw new Error(`candidate ledger ${file} has an unexpected shape`);
   }
   return data;
 }
 
-// ponytail: whole-file rewrite via temp+rename is atomic per write but last-writer-wins across processes;
-// add a lock only if concurrent evaluators ever contend.
-function writeCandidates(home, data) {
+// Only synchronous work runs under the lock. Never steal a slow writer's lock.
+async function withCandidateLedger(home, update) {
   const file = candidatesStatePath(home);
+  const lock = `${file}.lock`;
   mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-  renameSync(tmp, file);
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for candidate ledger lock: ${lock}`);
+      await delay(10);
+    }
+  }
+  const owner = directoryIdentity(lock);
+  try {
+    const data = readCandidates(home);
+    function save() {
+      const tmp = `${file}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+        if (directoryIdentity(lock) !== owner) throw new Error("Candidate ledger lock changed");
+        renameSync(tmp, file);
+      } finally {
+        rmSync(tmp, { force: true });
+      }
+    }
+    return update(data, save);
+  } finally {
+    if (directoryIdentity(lock) === owner) rmdirSync(lock);
+  }
 }
 
 export function readCandidateStates(home = null) {
@@ -335,15 +358,27 @@ export function readCandidateStates(home = null) {
 
 // `pending` (re)registers a candidate; every other state must follow CANDIDATE_NEXT from the stored state.
 export async function recordCandidateState(id, state, options = {}) {
-  return transition(id, state, options);
+  return withCandidateLedger(options.home, (data, save) => {
+    const rec = transition(data, id, state, options);
+    save();
+    return rec;
+  });
+}
+
+// Keep publication and registration together: a failed ledger write rolls back
+// the directory swap before another writer can register a different draft.
+export function publishCandidate(id, home, meta, stage) {
+  return withCandidateLedger(home, (data, save) => stage.promote((dir) => {
+    transition(data, id, "pending", { dir, meta });
+    save();
+  }));
 }
 
 // Only the evaluator can attach a graduation receipt. A manual ledger edit cannot
 // assert that a comparison took place by passing in a reason, meta or options.
-function transition(id, state, { home = null, dir = null, meta = null, reason = null }, graduation = null) {
+function transition(data, id, state, { dir = null, meta = null, reason = null }, graduation = null) {
   if (!CANDIDATE_ID_RE.test(String(id))) throw new Error(`invalid candidate id: ${JSON.stringify(id)}`);
   if (state !== "pending" && !CANDIDATE_NEXT[state]) throw new Error(`invalid candidate state: ${JSON.stringify(state)}`);
-  const data = readCandidates(home);
   const prev = data.candidates[id];
   if (state !== "pending") {
     if (!prev) throw new Error(`unknown candidate: ${id}`);
@@ -361,7 +396,6 @@ function transition(id, state, { home = null, dir = null, meta = null, reason = 
     if (!candidateStatus(id, rec).eligible) throw new Error("candidate changed before graduation");
   }
   data.candidates[id] = rec;
-  writeCandidates(home, data);
   return rec;
 }
 
@@ -439,36 +473,35 @@ export async function evaluateCandidateLifecycle(id, {
     ? { id, draftId: rec.draftId, ...identity } : null;
   out.comparison = await compareSkill(draft, readVerifiedTrial, minUses, demoteBelow);
   const { action, reason } = out.comparison;
-  const unchanged = () => {
-    const latest = readCandidates(home).candidates[id];
-    return latest?.draftId === rec.draftId && latest?.state === out.state && latest?.dir === rec.dir &&
-      latest?.createdAt === rec.createdAt && latest?.registeredBundleSha256 === rec.registeredBundleSha256 &&
-      bundleIdentity(rec.dir)?.bundleSha256 === identity?.bundleSha256;
-  };
-  const stale = () => ({ ...out, reason: "draft changed during review", comparison: { action: "hold" } });
-  if (!unchanged()) return stale();
-  const move = (to, why) => {
-    const proof = to === "graduated" ? { ...draft, receiptSha256: out.comparison.receiptSha256 } : null;
-    transition(id, to, { home, reason: why }, proof);
-    Object.assign(out, { state: to, eligible: to === "graduated", transitioned: true, reason: why });
-  };
-  if (action === "demote") {
-    move("demoted", reason);
-    return out;
+  if (action !== "demote" && !(draft && rec.state === "verified" && action === "hold")) {
+    out.validation = await validateSkillDir(rec.dir, { runSecurity: true, strictSecurity: true, qualityFloor: 25, allowMissingScanner });
   }
-  if (draft && rec.state === "verified" && action === "hold") return { ...out, reason };
 
-  out.validation = await validateSkillDir(rec.dir, { runSecurity: true, strictSecurity: true, qualityFloor: 25, allowMissingScanner });
-  if (!unchanged()) return stale();
-  if (!out.validation.ok) {
-    move("demoted", `revalidation failed: ${out.validation.errors.join("; ")}`);
+  return withCandidateLedger(home, (data, save) => {
+    const latest = data.candidates[id];
+    if (!latest || latest.draftId !== rec.draftId || latest.state !== rec.state || latest.dir !== rec.dir ||
+        latest.createdAt !== rec.createdAt || latest.registeredBundleSha256 !== rec.registeredBundleSha256 ||
+        bundleIdentity(rec.dir)?.bundleSha256 !== identity?.bundleSha256) {
+      return { ...out, reason: "draft changed during review", comparison: { action: "hold" } };
+    }
+    const move = (to, why) => {
+      const proof = to === "graduated" ? { ...draft, receiptSha256: out.comparison.receiptSha256 } : null;
+      transition(data, id, to, { reason: why }, proof);
+      Object.assign(out, { state: to, eligible: to === "graduated", transitioned: true, reason: why });
+    };
+    if (action === "demote") {
+      move("demoted", reason);
+    } else if (!out.validation) {
+      return { ...out, reason };
+    } else if (!out.validation.ok) {
+      move("demoted", `revalidation failed: ${out.validation.errors.join("; ")}`);
+    } else if (!draft) {
+      return { ...out, reason: "bundle missing registration or changed since staging" };
+    } else {
+      if (rec.state === "pending") move("verified", "passed strict validation");
+      if (action === "graduate") move("graduated", reason);
+    }
+    if (out.transitioned) save();
     return out;
-  }
-  if (!draft) return { ...out, reason: "bundle missing registration or changed since staging" };
-  if (rec.state === "pending") move("verified", "passed strict validation");
-  if (action === "graduate") {
-    if (!unchanged()) return stale();
-    move("graduated", reason);
-  }
-  return out;
+  });
 }

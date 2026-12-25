@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Tests for pack.mjs and vault.mjs (doctor/trim/graduate) across harnesses cleanly in temp HOME.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs, { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -132,18 +133,6 @@ try {
   assert.equal(partialPin.gap, true);
   assert.deepEqual(partialPin.missingPins, ["missing-skill"]);
 
-  // Graduate vetted synthesized skill without committing unrelated staged files
-  const vaultRepo = path.join(tmp, "repos/skill-vault");
-  mkdirSync(path.join(vaultRepo, "skills"), { recursive: true });
-  execFileSync("git", ["-C", vaultRepo, "init", "-q"]);
-  execFileSync("git", ["-C", vaultRepo, "config", "user.name", "Test"]);
-  execFileSync("git", ["-C", vaultRepo, "config", "user.email", "test@example.com"]);
-  execFileSync("git", ["-C", vaultRepo, "config", "commit.gpgsign", "false"]);
-  writeFileSync(path.join(vaultRepo, "README.md"), "# Vault\n");
-  execFileSync("git", ["-C", vaultRepo, "add", "README.md"]);
-  execFileSync("git", ["-C", vaultRepo, "commit", "-q", "-m", "init"]);
-  writeFileSync(path.join(vaultRepo, "unrelated.txt"), "do not commit me\n");
-  execFileSync("git", ["-C", vaultRepo, "add", "unrelated.txt"]);
   const synthDir = path.join(tmp, "synth/custom-vitest");
   mkdirSync(synthDir, { recursive: true });
   writeFileSync(
@@ -164,11 +153,26 @@ try {
     process.env.PATH = origPath;
   }
 
-  const grad = await graduateSkill(synthDir, { home: tmp, commit: true, push: false, strictSecurity: false });
-  assert.equal(grad.ok, true, `graduate failed: ${grad.error}`);
-  assert.ok(existsSync(path.join(vaultRepo, "skills/custom-vitest/SKILL.md")));
-  const stagedAfter = execFileSync("git", ["-C", vaultRepo, "diff", "--cached", "--name-only"], { encoding: "utf8" }).trim();
-  assert.equal(stagedAfter, "unrelated.txt", "graduate must not commit unrelated staged files");
+  await test("graduate leaves unrelated staged files uncommitted", {
+    skip: process.env.SKILL_ROUTER_TEST_NO_COMMIT === "1",
+  }, async () => {
+    const vaultRepo = path.join(tmp, "repos/skill-vault");
+    mkdirSync(path.join(vaultRepo, "skills"), { recursive: true });
+    execFileSync("git", ["-C", vaultRepo, "init", "-q"]);
+    execFileSync("git", ["-C", vaultRepo, "config", "user.name", "Test"]);
+    execFileSync("git", ["-C", vaultRepo, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", vaultRepo, "config", "commit.gpgsign", "false"]);
+    writeFileSync(path.join(vaultRepo, "README.md"), "# Vault\n");
+    execFileSync("git", ["-C", vaultRepo, "add", "README.md"]);
+    execFileSync("git", ["-C", vaultRepo, "commit", "-q", "-m", "init"]);
+    writeFileSync(path.join(vaultRepo, "unrelated.txt"), "do not commit me\n");
+    execFileSync("git", ["-C", vaultRepo, "add", "unrelated.txt"]);
+    const grad = await graduateSkill(synthDir, { home: tmp, commit: true, push: false, strictSecurity: false });
+    assert.equal(grad.ok, true, `graduate failed: ${grad.error}`);
+    assert.ok(existsSync(path.join(vaultRepo, "skills/custom-vitest/SKILL.md")));
+    const stagedAfter = execFileSync("git", ["-C", vaultRepo, "diff", "--cached", "--name-only"], { encoding: "utf8" }).trim();
+    assert.equal(stagedAfter, "unrelated.txt", "graduate must not commit unrelated staged files");
+  });
 
   // S2: project-local skill must NOT override vault/core skill on id collision (routed or pinned)
   const projOverride = path.join(repo, ".claude/skills/cloudflare-d1");
@@ -289,6 +293,128 @@ function packFixture(t) {
   return { home, cwd, pack, addSkill };
 }
 
+test("a foreign manifest or an unrelated directory added during assembly never authorizes cleanup", async (t) => {
+  const { home, pack } = packFixture(t);
+  const dir = path.join(home, "pack");
+  mkdirSync(dir);
+  const file = path.join(dir, "manifest.json");
+  writeFileSync(file, '{"name":"another app"}');
+  await assert.rejects(pack(), /Refusing to overwrite/);
+  assert.equal(readFileSync(file, "utf8"), '{"name":"another app"}');
+  rmSync(file);
+  const assembling = pack();
+  mkdirSync(path.join(dir, "project"));
+  await assert.rejects(assembling, /Refusing to overwrite/);
+  assert.ok(existsSync(path.join(dir, "project")));
+});
+
+for (const name of [
+  "skills/mine/notes",
+  "synthesized/mine/notes",
+  "remote-stage/mine/notes",
+  "claude-plugin/skills/mine/notes",
+  "claude-plugin/.claude-plugin/notes",
+]) {
+  test(`repack preserves unowned ${name} inside a valid pack`, async (t) => {
+    const { pack, addSkill } = packFixture(t);
+    addSkill("migration");
+    const { packDir } = await pack({ explicitSkills: ["migration"] });
+    const notes = path.join(packDir, name);
+    mkdirSync(path.dirname(notes), { recursive: true });
+    writeFileSync(notes, "keep");
+    await assert.rejects(pack(), /Refusing to overwrite/);
+    assert.equal(readFileSync(notes, "utf8"), "keep");
+  });
+}
+
+test("repack rechecks nested entries before replacing a pack", async (t) => {
+  const { pack, addSkill } = packFixture(t);
+  addSkill("migration");
+  const { packDir } = await pack({ explicitSkills: ["migration"] });
+  const assembling = pack();
+  const link = path.join(packDir, "skills/migration");
+  rmSync(link);
+  mkdirSync(link);
+  writeFileSync(path.join(link, "notes"), "keep");
+  await assert.rejects(assembling, /Refusing to overwrite/);
+  assert.equal(readFileSync(path.join(link, "notes"), "utf8"), "keep");
+});
+
+test("assembly and publication failures leave the working pack intact", async (t) => {
+  const { home, pack, addSkill } = packFixture(t);
+  addSkill("migration");
+  const first = await pack({ explicitSkills: ["migration"] });
+  const file = path.join(first.packDir, "manifest.json");
+  const before = readFileSync(file);
+  const write = fs.writeFileSync;
+  const rename = fs.renameSync;
+  let failWrite = true;
+  t.mock.method(fs, "writeFileSync", (target, ...args) => {
+    if (failWrite && path.basename(target) === "manifest.json") {
+      assert.deepEqual(readFileSync(file), before);
+      throw new Error("assembly failed");
+    }
+    return write(target, ...args);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === first.packDir && path.basename(from) !== "old") throw new Error("publication failed");
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  await assert.rejects(pack({ task: "different" }), /assembly failed/);
+  failWrite = false;
+  await assert.rejects(pack({ task: "different" }), /publication failed/);
+  assert.deepEqual(readFileSync(file), before);
+  assert.ok(existsSync(first.attached[0].skillFile));
+  assert.deepEqual(readdirSync(home).filter((n) => n.startsWith(".pack-")), []);
+  assert.equal(readFileSync(usageLogPath(home), "utf8").trim().split("\n").length, 1);
+});
+
+test("abrupt exit between renames retains the previous complete pack", async (t) => {
+  const { home, pack } = packFixture(t);
+  const { packDir } = await pack();
+  const before = readFileSync(path.join(packDir, "manifest.json"));
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { packSkills } from ${JSON.stringify(new URL("./pack.mjs", import.meta.url).href)};
+    const [home, outDir] = process.argv.slice(1);
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (from === outDir) process.exit(77);
+    };
+    syncBuiltinESMExports();
+    await packSkills({ home, outDir, task: "replacement" });
+  `, home, packDir], { encoding: "utf8" });
+  assert.equal(result.status, 77, result.stderr);
+  const backup = readdirSync(home).find((n) => n.startsWith(".pack-backup-"));
+  const old = path.join(home, backup, "old");
+  assert.deepEqual(readFileSync(path.join(old, "manifest.json")), before);
+  assert.ok(existsSync(path.join(old, "routed-skills.md")));
+});
+
+test("legacy and budgeted packs report count-truncated and validation-rejected pins", async (t) => {
+  const { home, pack, addSkill } = packFixture(t);
+  addSkill("valid");
+  addSkill("invalid");
+  writeFileSync(path.join(home, ".agents/skills/invalid/SKILL.md"), "---\nname: invalid\n---\nMissing description.\n");
+  for (const quotaTier of [undefined, "normal"]) {
+    for (const maxSkills of [1, 2]) {
+      const result = await pack({ task: "valid", explicitSkills: ["valid", "Invalid"], maxSkills, quotaTier });
+      assert.deepEqual(result.attached.map((s) => s.id), ["valid"]);
+      assert.deepEqual(result.missingPins, ["invalid"]);
+      assert.equal(result.gap, true);
+      assert.equal(result.decision, "gap");
+      if (maxSkills === 2) assert.match(result.warnings.join(" "), /Skipped invalid/);
+    }
+  }
+});
+
 test("effective skill and token limits control real routing and token totals", async (t) => {
   const { pack, addSkill } = packFixture(t);
   const costs = Array.from({ length: 5 }, (_, i) => addSkill(`migration-${i}`));
@@ -367,6 +493,34 @@ test("stack enriches routing and conditional telemetry without changing the task
   }
 });
 
+test("remote packs can be replaced unless the attached bundle has extra entries", async (t) => {
+  const { home, pack } = packFixture(t);
+  const bin = path.join(home, ".local/bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(path.join(bin, "gh"), `#!/bin/sh
+case "$2" in
+  search) echo '[{"repository":"fixture/repo","name":"migration"}]' ;;
+  preview) printf '%s\\n' '---' 'name: migration' 'description: Use when testing SQLite migrations.' '---' '## Workflow' 'Verify the migration.' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(path.join(bin, "skillspector"), "#!/bin/sh\necho '{}'\n", { mode: 0o755 });
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  });
+  const options = { allowRemote: true };
+  const first = await pack(options);
+  assert.equal(first.attached[0]?.source, "remote:fixture/repo", first.warnings.join("\n"));
+  const next = await pack(options);
+  const notes = path.join(next.packDir, "skills/migration/notes");
+  writeFileSync(notes, "keep");
+  await assert.rejects(pack(), /Refusing to overwrite/);
+  assert.equal(readFileSync(notes, "utf8"), "keep");
+});
+
 test("synthesis telemetry includes only skills that fit the remaining budget", async (t) => {
   const { home, pack } = packFixture(t);
   const bin = path.join(home, ".local/bin");
@@ -385,10 +539,22 @@ test("synthesis telemetry includes only skills that fit the remaining budget", a
   const result = await pack(options);
   assert.equal(result.decision, "synthesized", result.warnings.join("\n"));
   assert.deepEqual(result.synthesizedIds, ["build-widget"]);
+  const generated = readFileSync(result.attached[0].skillFile, "utf8");
+  assert.equal(readFileSync(path.join(result.claudePluginRoot, "skills/build-widget/SKILL.md"), "utf8"), generated);
+  assert.equal(readFileSync(path.join(result.packDir, "skills/build-widget/SKILL.md"), "utf8"), generated);
+  assert.equal(result.synthesized[0].path, path.join(result.packDir, "synthesized/build-widget"));
+  assert.deepEqual(JSON.parse(readFileSync(path.join(result.packDir, "manifest.json"), "utf8")), result);
   assert.equal(result.tokensUsed, estimateTokens(description) + estimateTokens(body));
+  const notes = path.join(result.synthesized[0].path, "notes");
+  writeFileSync(notes, "keep");
+  await assert.rejects(pack(), /Refusing to overwrite/);
+  assert.equal(readFileSync(notes, "utf8"), "keep");
+  rmSync(notes);
   const constrained = await pack({ ...options, contextWindowTokens: 8192 });
   assert.deepEqual(constrained.synthesizedIds, []);
   assert.deepEqual(constrained.attached, []);
   assert.equal(constrained.tokensUsed, 0);
   assert.equal(constrained.gap, true);
+  assert.equal(existsSync(result.synthesized[0].path), false);
+  assert.equal((await pack(options)).decision, "synthesized");
 });

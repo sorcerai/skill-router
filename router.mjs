@@ -197,9 +197,7 @@ export function routeTask(query, itemsIterable, options = {}) {
   const outcomeBySkill = stats instanceof Map ? stats : stats?.bySkill instanceof Map ? stats.bySkill : null;
 
   const scored = [];
-  const docById = new Map();
   for (const doc of corpus.docs) {
-    docById.set(doc.item.id, doc);
     const { confidence, breakdown } = scoreDoc(doc, ctx, corpus);
     const pinned = ctx.explicitSkills.includes(doc.item.id);
     breakdown.outcome = pinned || !outcomeBySkill ? 0 : outcomeAdjustment(outcomeBySkill.get(doc.item.id));
@@ -220,8 +218,6 @@ export function routeTask(query, itemsIterable, options = {}) {
     }
   }
 
-  // Boost explicitly pinned skills to top while still reporting missing pins.
-  const missingPins = ctx.explicitSkills.filter((id) => !docById.has(id));
   // Rank on lexical confidence + empirical outcome prior; rounding keeps true ties on stable corpus order.
   const rank = (c) => Number((c.confidence + c.breakdown.outcome).toFixed(4));
   scored.sort((a, b) => {
@@ -240,6 +236,7 @@ export function routeTask(query, itemsIterable, options = {}) {
     estimatedTokens += skillCost;
   }
 
+  const missingPins = ctx.explicitSkills.filter((id) => !selected.some((item) => item.id === id));
   let decision = "route";
   if (!selected.length || missingPins.length) {
     decision = "gap";

@@ -1,12 +1,13 @@
 // Ephemeral per-pane modular skill pack materializer.
 // Bundles selected skills into `<outDir>` and emits harness-specific isolation flags
 // so spawned workers load ONLY their task skills without polluting global pools.
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { matchConditionalContext } from "./conditional.mjs";
 import { buildIndex, getIndex, loadSkill, slugify } from "./lib.mjs";
 import { routeTask } from "./router.mjs";
+import { directoryIdentity, privateDirectory, publishDirectory } from "./staging.mjs";
 import { fetchAndGateRemoteSkill, refusedStageRoot, searchRemoteSkills, synthesizeSkill } from "./synthesize.mjs";
 import { recordUsage } from "./usage.mjs";
 import { validateSkillDir } from "./validate.mjs";
@@ -49,10 +50,57 @@ export function resolveResourceBudget(options = {}) {
   };
 }
 
-function materializeSkillLink(sourceSkillFile, destSkillDir) {
-  const srcDir = realpathSync(path.dirname(sourceSkillFile));
-  if (existsSync(destSkillDir)) rmSync(destSkillDir, { recursive: true, force: true });
-  symlinkSync(srcDir, destSkillDir, "dir");
+// Only descend into generated directories. Skill links can point outside the pack.
+function matchesPackTree(dir, entries, layout) {
+  return entries.every((entry) => {
+    if (!Object.hasOwn(layout, entry.name)) return false;
+    const expected = layout[entry.name];
+    if (expected === "file") return entry.isFile();
+    if (expected === "link") return entry.isSymbolicLink();
+    if (!entry.isDirectory()) return false;
+    const child = path.join(dir, entry.name);
+    return matchesPackTree(child, readdirSync(child, { withFileTypes: true }), expected);
+  });
+}
+
+function checkPackDestination(dir) {
+  const identity = directoryIdentity(dir);
+  if (!identity) return null;
+  const entries = readdirSync(dir, { withFileTypes: true });
+  if (!entries.length) return identity;
+  const manifest = path.join(dir, "manifest.json");
+  const refused = new Error(`Refusing to overwrite non-empty directory without a matching pack manifest: ${dir}`);
+  if (!entries.some((e) => e.name === "manifest.json" && e.isFile())) throw refused;
+  let previous;
+  try {
+    previous = JSON.parse(readFileSync(manifest, "utf8"));
+  } catch {
+    throw refused;
+  }
+  if (previous?.version !== 2 || previous.packDir !== dir || !Array.isArray(previous.attached) ||
+      previous.routedMdPath !== path.join(dir, "routed-skills.md") ||
+      previous.claudePluginRoot !== path.join(dir, "claude-plugin") ||
+      !["routed-skills.md", "claude-plugin", "skills"].every((name) => entries.some((e) => e.name === name))) throw refused;
+
+  const skills = {};
+  const synthesized = {};
+  const pluginSkills = {};
+  const bundle = { "SKILL.md": "file" };
+  for (const item of previous.attached) {
+    if (!item?.id || item.id !== slugify(item.id)) throw refused;
+    skills[item.id] = typeof item.source === "string" && item.source.startsWith("remote:") ? bundle : "link";
+    if (item.synthesized === true) synthesized[item.id] = bundle;
+    pluginSkills[item.id] = "link";
+  }
+  if (!matchesPackTree(dir, entries, {
+    "manifest.json": "file",
+    "routed-skills.md": "file",
+    skills,
+    synthesized,
+    "remote-stage": {},
+    "claude-plugin": { ".claude-plugin": { "plugin.json": "file" }, skills: pluginSkills },
+  })) throw refused;
+  return identity;
 }
 
 function buildClaudePlugin(packDir, unitLabel, attachedItems) {
@@ -77,12 +125,11 @@ function buildClaudePlugin(packDir, unitLabel, attachedItems) {
   );
 
   for (const item of attachedItems) {
-    materializeSkillLink(item.skillFile, path.join(skillsDir, item.id));
+    symlinkSync(path.join("..", "..", "skills", item.id), path.join(skillsDir, item.id), "dir");
   }
-  return pluginRoot;
 }
 
-function buildRoutedMarkdown(task, attachedItems) {
+function buildRoutedMarkdown(task, attachedItems, stageDir) {
   const sections = [
     "# Ephemeral Routed Skill Pack",
     "",
@@ -93,7 +140,7 @@ function buildRoutedMarkdown(task, attachedItems) {
     "",
   ];
   for (const item of attachedItems) {
-    const content = readFileSync(item.skillFile, "utf8").trim();
+    const content = readFileSync(path.join(stageDir, "skills", item.id, "SKILL.md"), "utf8").trim();
     sections.push(`---\n<!-- skill: ${item.id} -->\n\n${content}\n`);
   }
   return sections.join("\n");
@@ -136,32 +183,14 @@ function harnessLaunchSpec(harness, packDir, attachedItems, claudePluginRoot, ro
 }
 
 export async function packSkills(options = {}) {
-  const {
-    task,
-    harness = "pi",
-    kind = null,
-    cwd = null,
-    outDir,
-    explicitSkills = [],
-    stackProfile = "",
-    minConfidence = 0.35,
-    allowRemote = false,
-    allowSynthesize = false,
-    runSecurity = true,
-    synthBackend = "auto",
-    home = null,
-  } = options;
+  const { task, outDir, cwd = null, home = null } = options;
 
   if (!task || !String(task).trim()) throw new Error("packSkills requires a non-empty `task`");
   if (!outDir) throw new Error("packSkills requires `outDir`");
 
-  const budget = resolveResourceBudget(options);
-  const enforceBudget = options.quotaTier != null || options.difficulty != null || budget.contextWindowTokens != null;
-  const stack = stackProfile?.trim();
-  const query = stack ? `${task}\n${stack}` : task;
   const packDir = path.resolve(outDir);
   const homeResolved = path.resolve(home || os.homedir());
-  const cwdResolved = cwd ? path.resolve(cwd) : null;
+  const cwdResolved = path.resolve(cwd || process.cwd());
   const tmpResolved = path.resolve(os.tmpdir());
   const tmpReal = realpathSync(os.tmpdir());
   if (
@@ -170,21 +199,50 @@ export async function packSkills(options = {}) {
     packDir === tmpResolved ||
     packDir === tmpReal ||
     homeResolved.startsWith(packDir + path.sep) ||
-    (cwdResolved && (packDir === cwdResolved || cwdResolved.startsWith(packDir + path.sep)))
+    packDir === cwdResolved || cwdResolved.startsWith(packDir + path.sep)
   ) {
     throw new Error(`Refusing unsafe pack output path: ${packDir}`);
   }
   const refused = refusedStageRoot(packDir, homeResolved, cwdResolved);
   if (refused) throw new Error(refused);
-  if (existsSync(packDir)) {
-    const entries = readdirSync(packDir);
-    const hasManifest = existsSync(path.join(packDir, "manifest.json"));
-    if (entries.length > 0 && !hasManifest) {
-      throw new Error(`Refusing to overwrite non-empty directory without pack manifest: ${packDir}`);
+  const expected = checkPackDestination(packDir);
+  const parent = path.dirname(packDir);
+  mkdirSync(parent, { recursive: true });
+  const base = realpathSync(parent);
+  const prefix = path.join(base, `.${path.basename(packDir)}-`);
+  const stage = privateDirectory(`${prefix}stage-`);
+  let scratch;
+  try {
+    // A fallback can pass validation but miss the budget. Publish only admitted bundles.
+    if (options.allowRemote || options.allowSynthesize) scratch = privateDirectory(`${prefix}fallback-`);
+    const { manifest, telemetry } = await assemblePack(options, packDir, stage.dir, scratch?.dir);
+    stage.check();
+    if (realpathSync(parent) !== base || checkPackDestination(packDir) !== expected) {
+      throw new Error(`Pack destination changed during assembly: ${packDir}`);
     }
+    publishDirectory(stage.dir, packDir, expected, `${prefix}backup-`);
+    await recordUsage({
+      event: "pack", harness: manifest.harness, kind: manifest.kind, query: task,
+      decision: manifest.decision, attachedIds: manifest.attached.map((a) => a.id), ...telemetry,
+    }, home);
+    return manifest;
+  } finally {
+    stage.cleanup();
+    scratch?.cleanup();
   }
-  rmSync(packDir, { recursive: true, force: true });
-  mkdirSync(path.join(packDir, "skills"), { recursive: true });
+}
+
+async function assemblePack(options, packDir, stageDir, scratchDir) {
+  const {
+    task, harness = "pi", kind = null, cwd = null, home = null, explicitSkills = [],
+    stackProfile = "", minConfidence = 0.35, allowRemote = false, allowSynthesize = false,
+    runSecurity = true, synthBackend = "auto",
+  } = options;
+  const budget = resolveResourceBudget(options);
+  const enforceBudget = options.quotaTier != null || options.difficulty != null || budget.contextWindowTokens != null;
+  const stack = stackProfile?.trim();
+  const query = stack ? `${task}\n${stack}` : task;
+  mkdirSync(path.join(stageDir, "skills"));
 
   await buildIndex({ home, cwd });
   const index = getIndex();
@@ -214,9 +272,11 @@ export async function packSkills(options = {}) {
     tokensUsed += cost;
     return true;
   }
+  const pins = Array.isArray(explicitSkills) ? explicitSkills.map(slugify).filter(Boolean) : [];
+  const isAttached = (id) => attached.some((item) => item.id === id);
   function needsFallback() {
-    return (route.gap || !attached.length) &&
-      (!enforceBudget || (attached.length < budget.maxSkillsEffective && tokensUsed < budget.budgetEffective));
+    return (!attached.length || pins.some((id) => !isAttached(id))) &&
+      attached.length < budget.maxSkillsEffective && (!enforceBudget || tokensUsed < budget.budgetEffective);
   }
 
   for (const item of route.selected) {
@@ -233,7 +293,7 @@ export async function packSkills(options = {}) {
     }
     if (!admit(item)) continue;
     const skillFile = item.realPath || item.path;
-    materializeSkillLink(skillFile, path.join(packDir, "skills", item.id));
+    symlinkSync(realpathSync(path.dirname(skillFile)), path.join(stageDir, "skills", item.id), "dir");
     attached.push({
       id: item.id,
       name: item.name,
@@ -248,20 +308,20 @@ export async function packSkills(options = {}) {
 
   // Fallback on missing capability / unfulfilled pins: try `gh skill` remote first if opted in.
   if (allowRemote && needsFallback()) {
-    const remoteQuery = route.missingPins?.[0] || route.missingCapabilities.slice(0, 4).join(" ") || task;
+    const remoteQuery = pins.find((id) => !isAttached(id)) || route.missingCapabilities.slice(0, 4).join(" ") || task;
     const remote = await searchRemoteSkills(remoteQuery, { limit: 3 });
     for (const hit of remote.results.slice(0, 2)) {
       const repo = hit.repository?.nameWithOwner || hit.repository;
       if (!repo || !hit.name) continue;
-      const fetched = await fetchAndGateRemoteSkill(repo, hit.name, path.join(packDir, "remote-stage"), { runSecurity });
+      const fetched = await fetchAndGateRemoteSkill(repo, hit.name, scratchDir, { runSecurity });
       if (!fetched.ok) {
         warnings.push(`Remote candidate ${repo}/${hit.name} rejected: ${fetched.error}`);
         continue;
       }
       const remoteSkill = await loadSkill(path.join(fetched.dir, "SKILL.md"), "remote");
-      if (!remoteSkill || !admit(remoteSkill)) continue;
+      if (!remoteSkill || isAttached(fetched.slug) || !admit(remoteSkill)) continue;
       const dest = path.join(packDir, "skills", fetched.slug);
-      cpSync(fetched.dir, dest, { recursive: true });
+      renameSync(fetched.dir, path.join(stageDir, "skills", fetched.slug));
       attached.push({
         id: fetched.slug,
         name: fetched.slug,
@@ -282,43 +342,46 @@ export async function packSkills(options = {}) {
       task,
       kind,
       cwd,
-      outDir: packDir,
+      outDir: scratchDir,
       home,
       backend: synthBackend,
       runSecurity,
     });
     const generated = synth.ok && await loadSkill(synth.skillFile, "ephemeral-synth");
-    if (generated && admit(generated)) {
-      materializeSkillLink(synth.skillFile, path.join(packDir, "skills", synth.slug));
+    if (generated && !isAttached(synth.slug) && admit(generated)) {
+      const relative = path.join("synthesized", synth.slug);
+      const dir = path.join(packDir, relative);
+      mkdirSync(path.join(stageDir, "synthesized"));
+      renameSync(synth.dir, path.join(stageDir, relative));
+      symlinkSync(path.join("..", relative), path.join(stageDir, "skills", synth.slug), "dir");
       attached.push({
         id: synth.slug,
         name: synth.slug,
         description: `Synthesized (${synth.backend}) for ${task.slice(0, 80)}`,
         source: "ephemeral-synth",
         confidence: 1.0,
-        skillFile: synth.skillFile,
-        originPath: synth.dir,
+        skillFile: path.join(dir, "SKILL.md"),
+        originPath: dir,
         synthesized: true,
       });
-      synthesized.push({ slug: synth.slug, path: synth.dir, backend: synth.backend, qualityScore: synth.validation.qualityScore });
+      synthesized.push({ slug: synth.slug, path: dir, backend: synth.backend, qualityScore: synth.validation.qualityScore });
     } else if (!synth.ok) {
       warnings.push(`Synthesis failed: ${synth.error}`);
     }
   }
 
   const routedMdPath = path.join(packDir, "routed-skills.md");
-  writeFileSync(routedMdPath, buildRoutedMarkdown(task, attached), "utf8");
-  const claudePluginRoot = buildClaudePlugin(packDir, `pack-${path.basename(packDir)}`, attached);
+  writeFileSync(path.join(stageDir, "routed-skills.md"), buildRoutedMarkdown(task, attached, stageDir), "utf8");
+  const claudePluginRoot = path.join(packDir, "claude-plugin");
+  buildClaudePlugin(stageDir, `pack-${path.basename(packDir)}`, attached);
   const launch = harnessLaunchSpec(harness, packDir, attached, claudePluginRoot, routedMdPath);
 
-  const missingPins = enforceBudget && Array.isArray(explicitSkills)
-    ? explicitSkills.map(slugify).filter((id) => id && !attached.some((item) => item.id === id))
-    : route.missingPins;
+  const missingPins = pins.filter((id) => !isAttached(id));
   const incompletePins = missingPins.length > 0;
   let conditionalMatches = [];
-  if (cwdResolved) {
+  if (cwd) {
     try {
-      const { matched } = matchConditionalContext({ rootDir: cwdResolved, task, stackProfile: stack });
+      const { matched } = matchConditionalContext({ rootDir: path.resolve(cwd), task, stackProfile: stack });
       // Keep project instruction text out of usage logs and pack metadata.
       conditionalMatches = matched.map(({ id, reason, pinned, bytes }) => ({ id, reason, pinned, bytes }));
     } catch (err) {
@@ -353,20 +416,6 @@ export async function packSkills(options = {}) {
     envOverrides: launch.envOverrides,
     promptHint: launch.promptHint,
   };
-  writeFileSync(path.join(packDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
-
-  await recordUsage(
-    {
-      event: "pack",
-      harness,
-      kind,
-      query: task,
-      decision: manifest.decision,
-      attachedIds: attached.map((a) => a.id),
-      ...telemetry,
-    },
-    home,
-  );
-
-  return manifest;
+  writeFileSync(path.join(stageDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  return { manifest, telemetry };
 }

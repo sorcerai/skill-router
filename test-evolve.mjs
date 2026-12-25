@@ -2,7 +2,8 @@
 // Tests for evolveSkill (synthesize.mjs), the candidate lifecycle (vault.mjs), and the evolve/pack CLI wiring.
 // No live LLM: candidates come from an injected `generator` or from fake `claude`/`codex` executables.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import fs, { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -365,6 +366,64 @@ for (const folder of ["evolved", "synthesized"]) {
   });
 }
 
+test("a matching draft with an extra file is not replaced", async () => {
+  const fx = fixture();
+  const first = await evolve(fx);
+  assert.equal(first.ok, true, first.rejectedReason);
+  writeFileSync(path.join(first.dir, "notes"), "keep");
+  const before = snapshot(fx.out);
+  const result = await evolve(fx, { generator: fromSlug(null, "A different draft.") });
+  assert.equal(result.ok, false);
+  assert.match(result.rejectedReason, /Refusing to replace unrelated draft directory/);
+  assert.deepEqual(snapshot(fx.out), before);
+});
+
+test("draft cleanup preserves unrelated output and a replacement at the same staging path", async () => {
+  const fx = fixture();
+  const unrelated = path.join(fx.out, "evolved", "flaky-tests");
+  mkdirSync(unrelated, { recursive: true });
+  writeFileSync(path.join(unrelated, "notes"), "keep");
+  assert.equal((await evolve(fx)).ok, false);
+  assert.equal(readFileSync(path.join(unrelated, "notes"), "utf8"), "keep");
+  assert.equal(existsSync(candidatesStatePath(fx.home)), false);
+
+  let replacement;
+  const result = await evolve(fx, { generator() {
+    const name = readdirSync(fx.out).find((n) => n.startsWith(".evolved-"));
+    replacement = path.join(fx.out, name);
+    fs.renameSync(replacement, `${replacement}.moved`);
+    mkdirSync(replacement);
+    writeFileSync(path.join(replacement, "notes"), "replacement");
+    return skillMd("flaky-tests");
+  } });
+  assert.equal(result.ok, false);
+  assert.equal(readFileSync(path.join(replacement, "notes"), "utf8"), "replacement");
+});
+
+test("a failed ledger rename restores the prior candidate and releases the lock", async (t) => {
+  const fx = fixture();
+  const first = await evolve(fx);
+  const before = snapshot(fx.out);
+  const ledger = candidatesStatePath(fx.home);
+  const original = readFileSync(ledger);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === ledger) throw new Error("ledger rename failed");
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const second = await evolve(fx, { generator: fromSlug(null, "A different draft.") });
+  assert.match(second.rejectedReason, /ledger rename failed/);
+  assert.deepEqual(snapshot(fx.out), before);
+  assert.deepEqual(readFileSync(ledger), original);
+  assert.equal(readCandidateStates(fx.home)[first.slug].state, "pending");
+  assert.deepEqual(readdirSync(path.dirname(ledger)), ["candidates.json"]);
+});
+
 test("project skill roots are protected by path and by their resolved destinations", async () => {
   for (const harness of [".claude", ".agents"]) {
     const fx = fixture();
@@ -568,7 +627,51 @@ test("graduate: a demoted candidate stays ineligible from a copied folder", asyn
   await attempt(); // same name only
 });
 
-test("graduate: the vault copy matches the source and removed files are committed as deletions", async () => {
+test("graduate pushes an unchanged skill on retry, including with commit disabled", async (t) => {
+  const fx = fixture();
+  const source = path.join(fx.base, "manual-skill");
+  const repo = path.join(fx.home, "repos", "skill-vault");
+  mkdirSync(path.join(repo, ".git"), { recursive: true });
+  mkdirSync(source);
+  writeFileSync(path.join(source, "SKILL.md"), skillMd("manual-skill"));
+  const bin = path.join(fx.base, "bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "git"), `#!/bin/sh
+case "$3" in
+  add|status) exit 0 ;;
+  push) echo push >> "$2/pushes"; test -f "$2/ready" ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH;
+  process.env.PATH = bin;
+  t.after(() => { process.env.PATH = oldPath; });
+  const options = { home: fx.home, strictSecurity: false, push: true };
+  await assert.rejects(graduateSkill(source, options), /push/);
+  writeFileSync(path.join(repo, "ready"), "");
+  assert.equal((await graduateSkill(source, options)).ok, true);
+  assert.equal((await graduateSkill(source, { ...options, commit: false })).ok, true);
+  await graduateSkill(source, { ...options, push: false });
+  assert.equal(readFileSync(path.join(repo, "pushes"), "utf8"), "push\npush\npush\n");
+});
+
+test("graduate: refuses an existing vault entry with a different skill name", async () => {
+  const fx = fixture();
+  const source = path.join(fx.base, "manual-skill");
+  const dest = path.join(fx.home, "repos/skill-vault/skills/manual-skill");
+  mkdirSync(source);
+  mkdirSync(dest, { recursive: true });
+  writeFileSync(path.join(source, "SKILL.md"), skillMd("manual-skill"));
+  writeFileSync(path.join(dest, "SKILL.md"), skillMd("other-skill"));
+  const result = await graduateSkill(source, { home: fx.home, strictSecurity: false, commit: false });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Refusing to replace unrelated vault directory/);
+  assert.equal(readFileSync(path.join(dest, "SKILL.md"), "utf8"), skillMd("other-skill"));
+});
+
+test("graduate: the vault copy matches the source and removed files are committed as deletions", {
+  skip: process.env.SKILL_ROUTER_TEST_NO_COMMIT === "1",
+}, async () => {
   const fx = fixture();
   const source = path.join(fx.base, "manual-skill");
   const extra = path.join(source, "references", "old.md");
@@ -673,6 +776,23 @@ test("lifecycle: manual state writes cannot mint proof, legacy and incomplete gr
     const held = await evaluateCandidateLifecycle(id, { ...opts, ...positive });
     assert.deepEqual([held.eligible, held.state], [false, "held"]);
   }
+});
+
+test("concurrent ledger writers retain every candidate and reject conflicting transitions", async () => {
+  const { home } = fixture();
+  const run = promisify(execFile);
+  const worker = (id, state) => run(process.execPath, ["--input-type=module", "-e", `
+    import { recordCandidateState } from "./vault.mjs";
+    await recordCandidateState(process.argv[1], process.argv[2], { home: process.argv[3] });
+  `, id, state, home], { cwd: here });
+  const ids = Array.from({ length: 8 }, (_, n) => `worker-${n}`);
+  await Promise.all(ids.map((id) => worker(id, "pending")));
+  const races = await Promise.allSettled([worker(ids[0], "verified"), worker(ids[0], "verified")]);
+  assert.equal(races.filter((r) => r.status === "fulfilled").length, 1);
+  assert.match(races.find((r) => r.status === "rejected").reason.stderr, /illegal candidate transition/);
+  const rows = readCandidateStates(home);
+  assert.deepEqual(Object.keys(rows).sort(), ids);
+  assert.deepEqual(rows[ids[0]].history.map((h) => h.state), ["pending", "verified"]);
 });
 
 test("lifecycle: independent review follows the exact draft and fails closed on concurrent restaging", async () => {
@@ -837,7 +957,7 @@ function runCli(args, { home, env = {}, cwd } = {}) {
   const res = spawnSync(process.execPath, [cli, ...args], {
     cwd,
     encoding: "utf8",
-    env: { PATH: "/usr/bin:/bin", HOME: home, ...env },
+    env: { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: os.tmpdir(), ...env },
   });
   return res;
 }
