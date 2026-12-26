@@ -64,6 +64,18 @@ OMP uses the `lib.mjs` next to its extension package, not `~/.claude/skill-route
 transport shells only. Both index and both tool bodies (`searchWithFallback`,
 `loadSkillById`) live in `lib.mjs`, so the two can't drift.
 
+## Checking tool references
+
+`skill-router validate <skill-dir> --tool-inventory tool_read,tool_write,skill_search`
+warns once per file for each unknown tool in the bundle. Use standalone names
+such as `tool_read` or `mcp__server__read`, or mark other names explicitly
+as `tool: skill_search`. Matching is exact and case-sensitive: `tool_read2`
+is not `tool_read`. Warnings do not fail validation.
+
+Library callers can pass `toolInventory` (an array or `Set` of names) to
+`validateSkillDir`. Omit the inventory to skip the check; an empty inventory
+declares that no tools are available.
+
 ## Skill evolution (`skill-router evolve`)
 
 Closed-loop, fail-closed drafting of a skill from failures. Lessons come from

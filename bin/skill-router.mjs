@@ -22,7 +22,7 @@ Usage:
   skill-router route "<task>" [--kind K] [--harness H] [--cwd DIR] [--k N] [--min-confidence F] [--json]
   skill-router context [--cwd DIR] [--files a,b] [--task "..."] [--max-bytes N] [--json]
   skill-router pack "<task>" --harness H --out DIR [--kind K] [--cwd DIR] [--skills a,b] [--max-skills N] [--max-tokens N] [--context-window N] [--quota-tier tight|normal|abundant] [--difficulty trivial|easy|moderate|hard|very_hard] [--stack-profile TEXT] [--use-outcomes] [--allow-remote] [--allow-synthesize] [--no-security] [--synth-backend auto|claude-sdk|codex|pi] [--json]
-  skill-router validate <skill-dir> [--security] [--strict-security] [--allow-missing-scanner] [--json]
+  skill-router validate <skill-dir> [--tool-inventory a,b] [--security] [--strict-security] [--allow-missing-scanner] [--json]
   skill-router synthesize "<task>" --out DIR [--slug NAME] [--kind K] [--cwd DIR] [--backend auto|claude-sdk|codex|pi] [--no-security] [--allow-missing-scanner] [--json]
   skill-router evolve "<task>" --out DIR [--lessons-json JSON | --lessons-file PATH] [--slug NAME] [--backend auto|claude-sdk|codex|pi] [--max-tokens N] [--home DIR] [--allow-missing-scanner] [--json]
   skill-router graduate <skill-dir> [--no-commit] [--push] [--allow-missing-scanner] [--json]
@@ -131,6 +131,7 @@ const { values, positionals } = parseArgs({
     receipts: { type: "boolean", default: false },
     // Scoped to `context` only so legacy commands keep rejecting unknown flags.
     ...(cmd === "context" ? { files: { type: "string" }, task: { type: "string" }, "max-bytes": { type: "string" } } : {}),
+    ...(cmd === "validate" ? { "tool-inventory": { type: "string" } } : {}),
     // Scoped like `context` above so other commands keep rejecting these flags.
     ...(cmd === "pack"
       ? {
@@ -231,6 +232,7 @@ if (cmd === "route") {
     process.exit(2);
   }
   const res = await validateSkillDir(dir, {
+    toolInventory: values["tool-inventory"]?.split(",").map((s) => s.trim()).filter(Boolean),
     runSecurity: values.security || values["strict-security"],
     strictSecurity: Boolean(values["strict-security"] || (values.security && !values["allow-missing-scanner"])),
   });

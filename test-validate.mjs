@@ -117,6 +117,43 @@ try {
     }
     return dir;
   };
+  await test("tool inventory accepts exact names in prose, code and calls", async () => {
+    const dir = mkSkill("known-tools", "Use `tool_read`, mcp__fs__read-file() and tool: `files.list`.");
+    const result = await validateSkillDir(dir, { toolInventory: ["tool_read", "mcp__fs__read-file", "files.list"] });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.warnings, []);
+  });
+
+  await test("unknown tools warn once per file without blocking strict admission", async () => {
+    const dir = mkSkill("unknown-tools", "Call tool_write() or `tool_write`.", {
+      "references/usage.md": "Then use tool: files.remove.",
+    });
+    const result = await validateSkillDir(dir, { strictSecurity: true, toolInventory: new Set(["tool_read"]) });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.warnings, [
+      "unknown tool in SKILL.md: tool_write",
+      "unknown tool in references/usage.md: files.remove",
+    ]);
+  });
+
+  await test("tool names never match prefixes or substrings of other identifiers", async () => {
+    const dir = mkSkill("tool-prefix", "Use tool_read2, not_tool_write or other-tool_delete.");
+    const result = await validateSkillDir(dir, { toolInventory: ["tool_read"] });
+    assert.deepEqual(result.warnings, ["unknown tool in SKILL.md: tool_read2"]);
+    const shorter = mkSkill("short-tool", "Use tool_read.");
+    const reverse = await validateSkillDir(shorter, { toolInventory: ["tool_read2"] });
+    assert.deepEqual(reverse.warnings, ["unknown tool in SKILL.md: tool_read"]);
+  });
+
+  await test("omitting the inventory disables checks; an empty inventory declares no tools", async () => {
+    const dir = mkSkill("optional-tools", "Run tool_read().");
+    const result = await validateSkillDir(dir);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.warnings, []);
+    const empty = await validateSkillDir(dir, { toolInventory: [] });
+    assert.deepEqual(empty.warnings, ["unknown tool in SKILL.md: tool_read"]);
+  });
+
   const gate = { runSecurity: true, strictSecurity: true, allowMissingScanner: true, qualityFloor: 0 };
   try {
     process.env.HOME = tmp;
@@ -272,6 +309,15 @@ try {
   }
 
   const cliBin = path.join(here, "bin", "skill-router.mjs");
+  await test("validate CLI reports inventory warnings and still exits successfully", () => {
+    const dir = mkSkill("cli-tools", "Use tool_read, tool_write and tool_read2.");
+    const cli = spawnSync(process.execPath, [cliBin, "validate", dir, "--tool-inventory", "tool_read, tool_write", "--json"], {
+      encoding: "utf8",
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.deepEqual(JSON.parse(cli.stdout).warnings, ["unknown tool in SKILL.md: tool_read2"]);
+  });
+
   const cliFail = spawnSync(process.execPath, [cliBin, "validate", good, "--security"], {
     env: { ...process.env, HOME: tmp, PATH: "" },
     encoding: "utf8",

@@ -132,6 +132,18 @@ function bundleEscapingRefs(text, fileDir, baseReal) {
   return hits;
 }
 
+// Recognize standalone tool_/mcp__ names and explicit `tool: name` references.
+// Consume the full identifier before lookup, including dotted and hyphenated parts.
+const TOOL_REFERENCE = /(?<![\w.-])(?:tool:[ \t]*`?|(?=tool_|mcp__))([\w-]+(?:\.[\w-]+)*)/g;
+
+function checkToolReferences(text, rel, inventory, warnings) {
+  const unknown = new Set();
+  for (const [, name] of text.matchAll(TOOL_REFERENCE)) {
+    if (!inventory.has(name)) unknown.add(name);
+  }
+  for (const name of unknown) warnings.push(`unknown tool in ${rel}: ${name}`);
+}
+
 export function scoreQuality(skillDir, fm, body) {
   let score = 0;
   const breakdown = { trigger: 0, structure: 0, verification: 0, boundaries: 0 };
@@ -210,6 +222,7 @@ export async function validateSkillDir(skillDir, options = {}) {
     allowSymlinkedEntry = false,
     qualityFloor = 25,
     maxDescriptionWords = 160,
+    toolInventory,
   } = options;
 
   const errors = [];
@@ -278,6 +291,9 @@ export async function validateSkillDir(skillDir, options = {}) {
     errors.push(`quality score ${quality.score} below floor ${qualityFloor}`);
   }
 
+  const inventory = Array.isArray(toolInventory) ? new Set(toolInventory) : toolInventory;
+  if (inventory) checkToolReferences(raw, "SKILL.md", inventory, warnings);
+
   // Fast built-in static scan over every text/script file in the skill bundle.
   let baseReal = absDir;
   let collected = { files: [], symlinks: [] };
@@ -299,6 +315,7 @@ export async function validateSkillDir(skillDir, options = {}) {
       continue;
     }
     const rel = (path.relative(baseReal, fp) || path.basename(fp)).replace(/\\/g, "/");
+    if (inventory && rel !== "SKILL.md") checkToolReferences(text, rel, inventory, warnings);
     if (INVISIBLE.test(text)) errors.push(`static security block in ${rel}: Invisible Unicode character`);
     text = text.normalize("NFKC");
     if (text.includes("<!--")) errors.push(`static security block in ${rel}: HTML comment`);
